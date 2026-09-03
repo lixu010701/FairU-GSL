@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "artifact_type": "paper_protocol_manifest",
+  "table": "Table 5",
+  "paper": {
+    "venue": "WSDM 2027",
+    "question": "Ablate FairU-GSL components on GRCN",
+    "reported_scale": "0-100 percentage points",
+    "reported_summary": "mean +/- std over five seeds"
+  },
+  "status": "protocol_with_reference_values",
+  "protocol": {
+    "backbone": "GRCN",
+    "datasets": ["GermanA", "Syn-1", "Syn-2"],
+    "outer_runs": 5,
+    "selection": {
+      "split": "validation",
+      "score": "1 - ACC_val + DeltaSP_val + DeltaEO_val",
+      "tie_break": ["higher validation AUC", "earlier epoch"],
+      "test_used_during_selection": false
+    },
+    "two_stage": {
+      "paper_strict": true,
+      "freeze_backbone": true,
+      "backbone_pretrain_epochs": 200,
+      "pretrain_note": "Explicit assumption because the manuscript states frozen S/U but does not publish a stage-1 epoch budget."
+    },
+    "full_parameters": {
+      "tau": 2.0,
+      "beta": 0.1,
+      "delta_eps": 0.2,
+      "stochastic_floor_sampling": true,
+      "edge_local_phi": true,
+      "fair_alpha_sp": 1.0,
+      "fair_alpha_eo": 1.0,
+      "fair_alpha_struct": 0.5
+    },
+    "variant_overrides": {
+      "UnGSL": {"delta_eps": 0.0, "stochastic_floor_sampling": false, "edge_local_phi": false, "fair_alpha_sp": 0.0, "fair_alpha_eo": 0.0, "fair_alpha_struct": 0.0},
+      "w/o phi": {"edge_local_phi": false},
+      "w/o SFS": {"stochastic_floor_sampling": false},
+      "w/o offset": {"delta_eps": 0.0},
+      "w/o Lfair": {"fair_alpha_sp": 0.0, "fair_alpha_eo": 0.0},
+      "Lfair only": {"fair_alpha_struct": 0.0},
+      "per-group epsilon": {"threshold_scope": "group"},
+      "Full": {}
+    }
+  },
+  "rows": [
+    {"dataset": "GermanA", "variants": ["UnGSL", "w/o phi", "w/o SFS", "w/o offset", "w/o Lfair", "Lfair only", "per-group epsilon", "Full"]},
+    {"dataset": "Syn-1", "variants": ["UnGSL", "w/o phi", "w/o SFS", "w/o offset", "w/o Lfair", "Lfair only", "per-group epsilon", "Full"]},
+    {"dataset": "Syn-2", "variants": ["UnGSL", "w/o phi", "w/o SFS", "w/o offset", "w/o Lfair", "Lfair only", "per-group epsilon", "Full"]}
+  ],
+  "reference_csv": "protocol/table5_reference.csv"
+}

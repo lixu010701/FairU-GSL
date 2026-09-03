@@ -1,0 +1,19 @@
+# Keep executable and documentation text stable across platforms.
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
+*.ini text eol=lf
+*.cfg text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=lf
+*.sha256 text eol=lf
+
+# Dataset payloads must retain their exact bytes for the published hashes.
+*.csv binary
+*.txt binary
+

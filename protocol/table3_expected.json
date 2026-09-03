@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "table": "Table 3",
+  "source": "FairU-GSL WSDM 2027 manuscript, Table 3",
+  "status": "reference_only",
+  "description": "Published summary values. These values are not seed-level observations and must not be used as synthetic input to the statistical test.",
+  "metrics": {
+    "acc": {
+      "improved_pairs": 43,
+      "median_change": 2.23,
+      "p_holm": 1.14e-12
+    },
+    "auc": {
+      "improved_pairs": 43,
+      "median_change": 1.82,
+      "p_holm": 1.14e-12
+    },
+    "f1": {
+      "improved_pairs": 41,
+      "median_change": 1.71,
+      "p_holm": 2.79e-08
+    },
+    "sp": {
+      "improved_pairs": 43,
+      "median_change": -3.65,
+      "p_holm": 1.14e-12
+    },
+    "eo": {
+      "improved_pairs": 43,
+      "median_change": -3.80,
+      "p_holm": 1.14e-12
+    }
+  },
+  "reproduction_note": "The manuscript does not publish the 43 pair-level means or the five-seed raw outputs. Run scripts/analyze_table3.py on the archived raw Table 2 records; do not fabricate those inputs from mean+/-std values."
+}

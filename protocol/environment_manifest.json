@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "artifact_type": "environment_protocol",
+  "status": "target_lock_with_run_fields_to_fill",
+  "paper": {
+    "hardware": "one NVIDIA RTX 2080 Ti GPU",
+    "optimizer": "Adam",
+    "reported_python": null,
+    "reported_torch": null,
+    "note": "The manuscript reports the GPU and optimizer but not complete package versions. Fill observed fields from the exact run host; do not infer them from a different machine."
+  },
+  "target": {
+    "environment_file": "environment.yml",
+    "requirements_lock": "requirements-lock.txt",
+    "python": "3.10.13",
+    "torch": "2.1.2",
+    "cuda_runtime": "12.1",
+    "numpy": "1.26.4",
+    "scipy": "1.11.4",
+    "pandas": "2.1.4",
+    "scikit_learn": "1.3.2"
+  },
+  "observed_run": {
+    "fill_before_claiming_reproduction": true,
+    "python_version": null,
+    "torch_version": null,
+    "torch_cuda_version": null,
+    "cuda_driver": null,
+    "gpu_name": null,
+    "gpu_memory_mib": null,
+    "deterministic_requested": null,
+    "pip_freeze_sha256": null,
+    "nvidia_smi_sha256": null
+  },
+  "capture_command": "python -B scripts/capture_environment.py --output artifacts/environment/environment.json"
+}

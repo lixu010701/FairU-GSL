@@ -1,0 +1,41 @@
+dataset,method,status,acc,acc_std,auc,auc_std,f1,f1_std,sp,sp_std,eo,eo_std,graph_source,external_dependency
+BailA,FairGNN,reference,93.92,0.36,93.20,0.31,91.52,0.41,10.30,1.94,9.65,2.02,original,official FairGNN implementation
+BailA,+UnGSL graph,reference,94.10,0.51,94.08,0.62,92.04,0.50,11.74,1.70,10.41,1.78,UnGSL,official FairGNN implementation
+BailA,+FairU-GSL graph,reference,94.82,0.47,96.06,0.65,93.76,0.57,6.88,0.72,4.21,0.83,FairU-GSL,official FairGNN implementation
+BailA,NIFTY,reference,78.95,1.73,79.40,1.60,77.75,1.54,30.15,4.08,16.68,3.33,original,official NIFTY implementation
+BailA,FairVGNN,reference,78.17,1.36,85.95,1.26,73.34,0.68,30.87,3.04,21.22,2.68,original,official FairVGNN implementation
+BailA,EDITS,reference,69.92,1.63,67.04,0.46,68.63,1.48,12.18,4.34,16.45,3.23,original,official EDITS implementation
+BailA,FairDrop,reference,95.27,0.39,97.07,0.28,94.84,0.43,8.62,0.36,5.32,0.82,original,official FairDrop implementation
+BailA,FairSIN,reference,94.49,0.47,96.75,0.33,92.43,0.35,7.62,0.97,2.94,0.45,original,official FairSIN implementation
+BailA,Re-balancing,reference,93.78,0.98,94.68,0.46,91.62,0.73,8.95,0.46,3.84,0.46,original,official Re-balancing implementation
+BailA,Ours,reference,95.43,0.49,97.72,0.59,95.02,0.54,6.43,0.35,2.17,0.67,FairU-GSL,local FairU-GSL implementation
+CreditA,FairGNN,reference,75.95,1.32,64.61,2.99,67.65,1.21,28.83,4.14,26.89,5.28,original,official FairGNN implementation
+CreditA,+UnGSL graph,reference,76.62,1.24,73.86,2.47,68.03,1.16,18.46,3.36,16.92,3.71,UnGSL,official FairGNN implementation
+CreditA,+FairU-GSL graph,reference,77.41,1.19,78.94,2.51,68.91,1.04,5.14,1.32,3.76,1.20,FairU-GSL,official FairGNN implementation
+CreditA,NIFTY,reference,74.33,0.46,70.49,0.13,66.64,0.64,12.16,0.54,9.91,0.50,original,official NIFTY implementation
+CreditA,FairVGNN,reference,77.12,0.27,73.67,0.00,67.53,1.25,3.52,0.74,1.83,0.43,original,official FairVGNN implementation
+CreditA,EDITS,reference,77.24,0.15,65.04,0.28,68.14,0.26,12.53,3.19,9.70,2.56,original,official EDITS implementation
+CreditA,FairDrop,reference,77.32,2.33,79.96,3.92,68.39,3.22,13.93,3.65,14.31,5.65,original,official FairDrop implementation
+CreditA,FairSIN,reference,76.95,1.64,78.65,2.97,67.65,1.78,5.34,1.68,3.97,0.74,original,official FairSIN implementation
+CreditA,Re-balancing,reference,76.34,1.75,77.64,1.64,68.69,1.75,6.43,1.76,5.67,1.65,original,official Re-balancing implementation
+CreditA,Ours,reference,78.08,1.40,80.82,3.22,69.56,1.03,2.58,0.76,1.47,0.80,FairU-GSL,local FairU-GSL implementation
+GermanA,FairGNN,reference,81.73,1.64,75.40,2.98,79.33,1.53,8.20,4.45,5.88,1.52,original,official FairGNN implementation
+GermanA,+UnGSL graph,reference,83.24,1.48,88.36,2.18,80.76,1.45,9.31,3.69,6.41,1.74,UnGSL,official FairGNN implementation
+GermanA,+FairU-GSL graph,reference,85.63,1.75,92.08,2.12,83.12,2.08,4.87,2.44,2.86,1.29,FairU-GSL,official FairGNN implementation
+GermanA,NIFTY,reference,77.73,3.83,68.60,5.91,75.46,2.96,7.63,3.02,3.57,2.01,original,official NIFTY implementation
+GermanA,FairVGNN,reference,79.07,1.00,85.08,0.66,76.07,0.62,4.16,2.63,4.20,1.18,original,official FairVGNN implementation
+GermanA,EDITS,reference,78.04,1.64,59.85,2.36,77.63,3.63,19.74,5.75,16.63,6.21,original,official EDITS implementation
+GermanA,FairDrop,reference,86.72,2.83,93.51,1.60,85.12,2.82,18.56,4.01,8.11,4.37,original,official FairDrop implementation
+GermanA,FairSIN,reference,85.95,1.37,91.95,1.87,83.65,5.64,5.34,2.76,4.98,1.84,original,official FairSIN implementation
+GermanA,Re-balancing,reference,85.16,1.45,93.16,1.64,82.34,2.64,6.45,2.97,6.34,1.79,original,official Re-balancing implementation
+GermanA,Ours,reference,87.84,2.33,94.23,2.19,85.48,3.26,3.98,4.63,2.02,2.46,FairU-GSL,local FairU-GSL implementation
+Pokec_z,FairGNN,reference,50.08,2.90,50.61,2.00,48.48,2.60,0.94,0.58,1.24,0.66,original,official FairGNN implementation
+Pokec_z,+UnGSL graph,reference,64.92,0.93,66.71,2.84,62.41,1.15,4.82,1.09,3.96,0.94,UnGSL,official FairGNN implementation
+Pokec_z,+FairU-GSL graph,reference,66.10,0.82,67.83,2.70,64.54,0.93,1.47,0.56,1.02,0.49,FairU-GSL,official FairGNN implementation
+Pokec_z,NIFTY,reference,65.42,0.51,64.65,0.52,64.98,0.51,5.69,0.37,2.61,0.30,original,official NIFTY implementation
+Pokec_z,FairVGNN,reference,65.30,0.27,65.85,0.32,64.88,0.33,3.62,0.51,1.03,0.21,original,official FairVGNN implementation
+Pokec_z,EDITS,reference,54.74,3.02,55.59,3.57,52.53,2.84,2.60,0.44,2.70,1.52,original,official EDITS implementation
+Pokec_z,FairDrop,reference,65.90,0.67,66.78,0.60,65.87,0.51,6.88,1.32,3.85,1.08,original,official FairDrop implementation
+Pokec_z,FairSIN,reference,63.95,1.27,66.29,2.12,61.26,0.43,3.67,1.21,3.17,0.37,original,official FairSIN implementation
+Pokec_z,Re-balancing,reference,65.34,0.34,65.31,1.27,63.27,0.94,2.67,1.04,2.89,0.89,original,official Re-balancing implementation
+Pokec_z,Ours,reference,66.62,0.74,68.29,3.57,66.47,0.82,0.87,0.43,0.67,0.45,FairU-GSL,local FairU-GSL implementation

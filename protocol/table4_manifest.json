@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "artifact_type": "paper_protocol_manifest",
+  "table": "Table 4",
+  "paper": {
+    "venue": "WSDM 2027",
+    "question": "Transfer the learned graph to FairGNN and compare fair-GNN baselines",
+    "reported_scale": "0-100 percentage points",
+    "reported_summary": "mean +/- std over five seeds",
+    "feature_policy": "Sensitive attributes are used for graph refinement/evaluation only and are excluded from predictor X.",
+    "pseudocode_note": "The FairU graph export follows the equation-derived protocol in README.md (Derived paper pseudocode); the PDF has no formal Algorithm 1 box."
+  },
+  "status": "protocol_with_reference_values",
+  "warning": "The official baseline repositories are external dependencies. Their reference rows are not executable from this repository until each checkout, commit, environment, command, and license is recorded.",
+  "protocol": {
+    "datasets": ["BailA", "CreditA", "GermanA", "Pokec_z"],
+    "outer_runs": 5,
+    "selection": {
+      "split": "validation",
+      "score": "1 - ACC_val + DeltaSP_val + DeltaEO_val",
+      "tie_break": ["higher validation AUC", "earlier epoch"],
+      "test_used_during_selection": false
+    },
+    "graph_inputs": ["original", "UnGSL", "FairU-GSL"],
+    "two_stage_source": "FairU-GSL and UnGSL graph exports must be produced after the backbone stage and frozen before FairGNN training; record the exact export config and hash.",
+    "methods": ["FairGNN", "NIFTY", "FairVGNN", "EDITS", "FairDrop", "FairSIN", "Re-balancing", "Ours"],
+    "fairu_graph_definition": "freeze the FairU-GSL refined graph learned by GRCN; train the official FairGNN classifier without changing its loss, hyperparameters, or training procedure",
+    "command_contract": {
+      "local_graph_export": "python -B scripts/export_graph.py --config <resolved_gcn_config> --output <graph.npz>",
+      "external_baseline": "<official-checkout-command> --dataset <dataset> --graph <graph.npz> --seed <seed>",
+      "required_external_fields": ["repository_url", "commit", "license", "environment_lock", "command", "stdout_log", "result_json"]
+    }
+  },
+  "rows": [
+    {"dataset": "BailA", "methods": ["FairGNN", "+UnGSL graph", "+FairU-GSL graph", "NIFTY", "FairVGNN", "EDITS", "FairDrop", "FairSIN", "Re-balancing", "Ours"]},
+    {"dataset": "CreditA", "methods": ["FairGNN", "+UnGSL graph", "+FairU-GSL graph", "NIFTY", "FairVGNN", "EDITS", "FairDrop", "FairSIN", "Re-balancing", "Ours"]},
+    {"dataset": "GermanA", "methods": ["FairGNN", "+UnGSL graph", "+FairU-GSL graph", "NIFTY", "FairVGNN", "EDITS", "FairDrop", "FairSIN", "Re-balancing", "Ours"]},
+    {"dataset": "Pokec_z", "methods": ["FairGNN", "+UnGSL graph", "+FairU-GSL graph", "NIFTY", "FairVGNN", "EDITS", "FairDrop", "FairSIN", "Re-balancing", "Ours"]}
+  ],
+  "reference_csv": "protocol/table4_reference.csv"
+}

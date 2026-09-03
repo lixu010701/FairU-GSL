@@ -1,0 +1,8 @@
+# Reference lock for the paper artifact (Linux, Python 3.10, RTX 2080 Ti).
+# Install the CUDA wheel from the official PyTorch index before this file when
+# the host does not provide a matching conda package.
+numpy==1.26.4
+scipy==1.11.4
+pandas==2.1.4
+scikit-learn==1.3.2
+torch==2.1.2

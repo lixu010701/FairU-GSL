@@ -1,0 +1,14 @@
+{
+  "backbone": "GRCN",
+  "description": "Exploratory GRCN threshold-offset sweep based on the paper sensitivity values. Inspect all trials as a sensitivity study; do not treat its selected winner as the fixed delta_eps=0.2 main-experiment protocol.",
+  "fixed_parameters": {
+    "beta": 0.1,
+    "entropy_runs": 3,
+    "paper_variant": "ablation_offset_sensitivity",
+    "use_sfs": true,
+    "use_phi": true
+  },
+  "parameters": {
+    "delta_eps": [0.0, 0.1, 0.2, 0.3, 0.5, 0.8]
+  }
+}

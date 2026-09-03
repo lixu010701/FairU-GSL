@@ -1,0 +1,20 @@
+{
+  "backbone": "GRCN",
+  "description": "Prospective paper-aligned Stage-2 GRCN grid. This is not a record of the historical paper search. FairU gate tau=2 is fixed in source; beta=0.1, delta_eps=0.2, K=3, SFS, and phi are verified against the base config.",
+  "fixed_parameters": {
+    "beta": 0.1,
+    "delta_eps": 0.2,
+    "entropy_runs": 3,
+    "use_sfs": true,
+    "use_phi": true
+  },
+  "parameters": {
+    "fair_alpha_eo": [0.1, 0.5, 1.0],
+    "fair_alpha_max": [0.1, 0.5, 1.0],
+    "fair_alpha_sp": [0.1, 0.5, 1.0],
+    "fair_alpha_struct": [0.0, 0.1, 0.5],
+    "fair_curriculum_kappa": [5.0, 10.0, 20.0],
+    "fair_curriculum_t0": [0.25, 0.5, 0.75],
+    "lambda_init": [-1.0, 0.0, 1.0]
+  }
+}

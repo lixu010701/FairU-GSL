@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "artifact_type": "raw_table2_result_schema",
+  "status": "input_contract",
+  "description": "One row per dataset, backbone, method, metric, and outer seed. Values are test metrics from a frozen validation-selected configuration.",
+  "required_columns": ["dataset", "backbone", "metric", "method", "seed", "value"],
+  "allowed_methods": ["UnGSL", "FairU-GSL"],
+  "allowed_metrics": ["ACC", "AUC", "F1", "SP", "EO"],
+  "value_scale": "0-100 percentage points",
+  "pairing": "The same five seed identifiers must occur for both methods within every feasible pair.",
+  "provenance_required": ["source_commit", "config_sha256", "dataset_sha256", "split_sha256", "environment_sha256", "evaluation_split"],
+  "test_isolation": "Rows are admissible only after model selection on validation; never use test rows for tuning.",
+  "example": "protocol/table3_input_template.csv"
+}
