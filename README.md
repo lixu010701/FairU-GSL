@@ -1,7 +1,7 @@
 # FairU-GSL
 
 Anonymous research artifact for **FairU-GSL: Fairness-Aware
-Uncertainty-Guided Graph Structure Learning** (WSDM 2027).
+Uncertainty-Guided Graph Structure Learning** .
 
 ## What the paper specifies
 
