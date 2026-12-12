@@ -1,3 +1,6 @@
+# SUBLIME sparse mode needs an official DGL package compatible with the
+# PyTorch 2.1.2 / CUDA 12.1 build below. Install and record that DGL package
+# separately rather than substituting an unverified version into this file.
 name: fairu-gsl-paper
 channels:
   - pytorch

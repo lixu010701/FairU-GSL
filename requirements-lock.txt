@@ -1,6 +1,9 @@
 # Reference lock for the paper artifact (Linux, Python 3.10, RTX 2080 Ti).
 # Install the CUDA wheel from the official PyTorch index before this file when
 # the host does not provide a matching conda package.
+# For SUBLIME sparse mode, also install and record an official DGL wheel
+# matching torch==2.1.2 and the selected CUDA runtime. No unverified DGL
+# version is claimed by this reference lock.
 numpy==1.26.4
 scipy==1.11.4
 pandas==2.1.4

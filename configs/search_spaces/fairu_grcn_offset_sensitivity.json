@@ -6,6 +6,7 @@
     "entropy_runs": 3,
     "paper_variant": "ablation_offset_sensitivity",
     "use_sfs": true,
+    "sfs_scope": "same",
     "use_phi": true
   },
   "parameters": {

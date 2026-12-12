@@ -6,6 +6,7 @@
     "delta_eps": 0.2,
     "entropy_runs": 3,
     "use_sfs": true,
+    "sfs_scope": "same",
     "use_phi": true
   },
   "parameters": {

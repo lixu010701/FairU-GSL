@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import csv
 import hashlib
 import itertools
 import json
@@ -185,10 +186,58 @@ def check_protocol_contracts(errors: list[str]) -> int:
             True,
         ),
         (
-            "paper strict rejects implicit minority subsampling",
+            "paper Section 6.10 accepts GRCN CreditA label ratio",
             "GRCN",
             {"paper_strict": True, "freeze_backbone": True,
-             "backbone_pretrain_epochs": 1, "minority_label_ratio": 0.5},
+             "backbone_pretrain_epochs": 1, "minority_label_ratio": 0.4,
+             "dataset": "creditA"},
+            False,
+        ),
+        (
+            "paper Section 6.10 rejects unprinted ratio",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "minority_label_ratio": 0.5,
+             "dataset": "creditA"},
+            True,
+        ),
+        (
+            "paper Section 6.10 rejects another backbone",
+            "PROGNN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "minority_label_ratio": 0.4,
+             "dataset": "creditA"},
+            True,
+        ),
+        (
+            "paper strict SFS all ablation",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1,
+             "paper_variant": "ablation_sfs_all", "sfs_scope": "all"},
+            False,
+        ),
+        (
+            "paper strict main rejects SFS all",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "paper_variant": "main",
+             "sfs_scope": "all"},
+            True,
+        ),
+        (
+            "paper strict w/o Lstruct",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1,
+             "paper_variant": "ablation_wo_lstruct", "fair_alpha_struct": 0.0},
+            False,
+        ),
+        (
+            "paper strict GRCN rejects observed fallback",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "skip_graph_learning": True},
             True,
         ),
         (
@@ -203,6 +252,68 @@ def check_protocol_contracts(errors: list[str]) -> int:
             "GRCN",
             {"paper_strict": True, "freeze_backbone": True,
              "backbone_pretrain_epochs": 1, "model_selection": "tradeoff"},
+            True,
+        ),
+        (
+            "paper Section 6.3 accepts printed UnGSL beta grid control",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "paper_variant": "ungsl_beta_sensitivity",
+             "dataset": "creditA", "beta": 0.95, "delta_eps": 0.0,
+             "use_sfs": False, "use_phi": False, "fair_alpha_sp": 0.0,
+             "fair_alpha_eo": 0.0, "fair_alpha_struct": 0.0},
+            False,
+        ),
+        (
+            "paper Section 6.3 rejects unprinted beta",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "paper_variant": "ungsl_beta_sensitivity",
+             "dataset": "creditA", "beta": 0.3, "delta_eps": 0.0,
+             "use_sfs": False, "use_phi": False, "fair_alpha_sp": 0.0,
+             "fair_alpha_eo": 0.0, "fair_alpha_struct": 0.0},
+            True,
+        ),
+        (
+            "paper Section 6.3 rejects another dataset",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "paper_variant": "ungsl_beta_sensitivity",
+             "dataset": "nba", "beta": 0.2, "delta_eps": 0.0,
+             "use_sfs": False, "use_phi": False, "fair_alpha_sp": 0.0,
+             "fair_alpha_eo": 0.0, "fair_alpha_struct": 0.0},
+            True,
+        ),
+        (
+            "paper Section 6.9 accepts CreditA offset grid",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "paper_variant": "ablation_offset_sensitivity",
+             "dataset": "creditA", "delta_eps": 0.8},
+            False,
+        ),
+        (
+            "paper Section 6.9 rejects GermanA example drift",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "paper_variant": "ablation_offset_sensitivity",
+             "dataset": "germanA", "delta_eps": 0.2},
+            True,
+        ),
+        (
+            "paper Section 6.9 rejects unprinted offset",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "paper_variant": "ablation_offset_sensitivity",
+             "dataset": "Syn-2", "delta_eps": 0.4},
+            True,
+        ),
+        (
+            "paper Section 6.10 ratio seed must be an integer",
+            "GRCN",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "minority_label_ratio": 0.4,
+             "minority_ratio_seed": 42.5, "dataset": "creditA"},
             True,
         ),
     ]
@@ -226,6 +337,41 @@ def check_protocol_contracts(errors: list[str]) -> int:
         if bool(observed) != should_error:
             errors.append(
                 f"IDGL inferred scalable-path contract failed at n_nodes={n_nodes}: "
+                + ("; ".join(observed) if observed else "expected an error")
+            )
+
+    for backbone, values, n_nodes, should_error in (
+        (
+            "PROSE",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "paper_square_max_nodes": 5000},
+            5001,
+            True,
+        ),
+        (
+            "IDGL",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "scalable_run": True,
+             "paper_square_max_nodes": 5000},
+            5001,
+            True,
+        ),
+        (
+            "IDGL",
+            {"paper_strict": True, "freeze_backbone": True,
+             "backbone_pretrain_epochs": 1, "scalable_run": True,
+             "paper_square_max_nodes": 5000},
+            5000,
+            False,
+        ),
+    ):
+        observed = semantic_config_errors(
+            backbone, values, explicit_keys=set(values), n_nodes=n_nodes
+        )
+        if bool(observed) != should_error:
+            errors.append(
+                f"Induced-square limit contract failed for {backbone} at "
+                f"n_nodes={n_nodes}: "
                 + ("; ".join(observed) if observed else "expected an error")
             )
 
@@ -433,7 +579,7 @@ def check_protocol_contracts(errors: list[str]) -> int:
     except (OSError, SyntaxError, TypeError, ValueError) as error:
         errors.append(f"Cannot exercise frozen-selection contracts: {error}")
 
-    return len(schema_cases) + 10
+    return len(schema_cases) + 13
 
 
 def check_core_formula_contracts(errors: list[str]) -> int:
@@ -706,7 +852,10 @@ def check_public_text(errors: list[str], extra_roots: list[Path]) -> int:
             continue
         try:
             text = path.read_text(encoding="utf-8")
-        except UnicodeError:
+        except UnicodeError as error:
+            errors.append(
+                f"Cannot decode public text file {path.relative_to(REPO_ROOT)}: {error}"
+            )
             continue
         except OSError as error:
             errors.append(
@@ -725,6 +874,116 @@ def check_public_text(errors: list[str], extra_roots: list[Path]) -> int:
         if path.resolve() not in scanner_sources and ABSOLUTE_PATH_RE.search(text):
             errors.append(f"Possible local absolute path: {path.relative_to(REPO_ROOT)}")
     return checked
+
+
+def check_dasfaa_alignment(errors: list[str]) -> int:
+    """Validate DASFAA schedules and the revised table/SFS contracts."""
+    checks = 0
+    expected_variants = [
+        "UnGSL", "w/o offset", "w/o phi", "w/o SFS", "w/o Lfair",
+        "w/o Lstruct", "per-group epsilon", "SFS (all)", "Full",
+    ]
+    try:
+        from run_paper import config_for_cell, load_manifest, table2_cells, table5_cells
+
+        generated = 0
+        for method in ("UnGSL", "FairU-GSL"):
+            _path, manifest = load_manifest("table2")
+            for cell in table2_cells(manifest, method):
+                config, _unresolved = config_for_cell(manifest, cell)
+                generated += 1
+                if config.get("sfs_scope") != "same":
+                    errors.append(f"Table 2 main/control cell escaped same-group SFS: {cell}")
+                if config["backbone"] == "GRCN" \
+                        and config.get("skip_graph_learning") is not False:
+                    errors.append(f"Strict GRCN schedule enables observed fallback: {cell}")
+        checks += 1
+        if generated != 86:
+            errors.append(f"Table 2 generated {generated} configs; expected 86")
+
+        _path, manifest5 = load_manifest("table5")
+        variants = list(manifest5["protocol"]["variant_overrides"])
+        checks += 1
+        if variants != expected_variants:
+            errors.append(f"Table 5 variant order/content differs from DASFAA: {variants}")
+        generated5 = 0
+        for cell in table5_cells(manifest5, None):
+            config, _unresolved = config_for_cell(manifest5, cell)
+            generated5 += 1
+            expected_scope = "all" if cell["method"] == "SFS (all)" else "same"
+            if config.get("sfs_scope") != expected_scope:
+                errors.append(f"Wrong SFS scope for Table 5 cell {cell}: {config.get('sfs_scope')}")
+        checks += 1
+        if generated5 != 27:
+            errors.append(f"Table 5 generated {generated5} configs; expected 27")
+    except (ImportError, KeyError, OSError, TypeError, ValueError) as error:
+        errors.append(f"Cannot validate generated DASFAA schedules: {error}")
+
+    try:
+        with (REPO_ROOT / "protocol" / "table5_reference.csv").open(
+            "r", encoding="utf-8-sig", newline=""
+        ) as stream:
+            rows = list(csv.DictReader(stream))
+        checks += 2
+        if len(rows) != 27 or {row["variant"] for row in rows} != set(expected_variants):
+            errors.append("Table 5 reference CSV does not contain the nine DASFAA rows per dataset")
+        if any(row["status"] != "reference" for row in rows):
+            errors.append("Table 5 reference values must remain reference-only, not raw results")
+    except (OSError, KeyError, csv.Error) as error:
+        errors.append(f"Cannot inspect Table 5 reference CSV: {error}")
+
+    try:
+        expected = json.loads(
+            (REPO_ROOT / "protocol" / "table3_expected.json").read_text(encoding="utf-8")
+        )
+        controlled = expected["controlled_comparison"]
+        significance = expected["section_6_4_significance"]
+        checks += 4
+        if controlled["backbone"] != "GRCN" or controlled["beta_grid"] != [
+            0.01, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 0.95
+        ]:
+            errors.append("DASFAA Table 3 beta* grid/backbone contract is incorrect")
+        if significance.get("n_pairs") != 43 or significance.get("n_seeds_per_pair_method") != 5:
+            errors.append("Section 6.4 requires 43 pairs and five seeds per pair/method")
+        for metric, expected_change in (("acc", 2.23), ("sp", 3.65), ("eo", 3.80)):
+            if significance["metrics"][metric].get("median_change") != expected_change:
+                errors.append(f"Section 6.4 {metric} median improvement is mistranscribed")
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+        errors.append(f"Cannot inspect Table 3/Section 6.4 contract: {error}")
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    protocol_readme = (REPO_ROOT / "protocol" / "README.md").read_text(encoding="utf-8")
+    export_source = (REPO_ROOT / "scripts" / "export_graph.py").read_text(encoding="utf-8")
+    for label, text in (("README", readme), ("protocol README", protocol_readme)):
+        checks += 2
+        if "DASFAA 2027" not in text or "WSDM 2027" in text:
+            errors.append(f"{label} does not identify the current DASFAA 2027 protocol")
+        if "does not contain a boxed" in text or "approximation, not" in text:
+            errors.append(f"{label} retains obsolete Algorithm 1 or strict-anchor language")
+    checks += 2
+    if '"paper": "DASFAA 2027 FairU-GSL"' not in export_source:
+        errors.append("Graph export metadata is not marked DASFAA 2027")
+    if "A square refined return is already the post-FairU paper structure" not in export_source:
+        errors.append("Graph export lacks the square-post-FairU priority guard")
+
+    feature_dimensions = "95, 17, 12, 26, 265, 276, 48, 48"
+    for label, relative in (
+        ("dataset README", "dataset/README.md"),
+        ("dataset provenance", "dataset/PROVENANCE.md"),
+    ):
+        text = (REPO_ROOT / relative).read_text(encoding="utf-8")
+        checks += 1
+        if feature_dimensions not in text or any(
+            obsolete in text
+            for obsolete in ("original Table 1", "includes the sensitive column")
+        ):
+            errors.append(f"{label} does not use the current post-exclusion Table 1 feature counts")
+    table2_source = (REPO_ROOT / "protocol" / "table2_manifest.json").read_text(encoding="utf-8")
+    checks += 1
+    if "post-exclusion predictor dimension" not in table2_source \
+            or "95/17/12/26/265/276/48/48" not in table2_source:
+        errors.append("Table 2 manifest retains an obsolete Table 1 feature-count convention")
+    return checks
 
 
 def check_datasets(errors: list[str]) -> None:
@@ -815,6 +1074,7 @@ def main() -> int:
     python_count = check_python_ast(errors)
     contract_count = check_protocol_contracts(errors)
     contract_count += check_core_formula_contracts(errors)
+    contract_count += check_dasfaa_alignment(errors)
     config_count = check_configs(errors)
     markdown_count = check_markdown_links(errors)
     text_count = check_public_text(errors, args.scan_path)

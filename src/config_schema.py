@@ -82,6 +82,7 @@ BACKBONE_CONFIG_KEYS = {
         "mi_ratio",
         "nlayers",
         "nlayers_cls",
+        "paper_square_max_nodes",
         "proj_dim",
         "rep_dim",
         "stage_ks",
@@ -104,6 +105,7 @@ BACKBONE_CONFIG_KEYS = {
         "graph_skip_conn",
         "max_iter",
         "num_anchors",
+        "paper_square_max_nodes",
         "scalable_run",
         "smoothness_ratio",
         "sparsity_ratio",
@@ -122,10 +124,25 @@ BACKBONE_CONFIG_KEYS = {
         "use_sparse_fair",
     }),
     "SUBLIME": frozenset({
+        "activation_learner",
+        "contrast_batch_size",
+        "contrastive_temperature",
+        "dropedge_cls",
+        "dropout_adj",
+        "dropout_cls",
+        "hidden_dim",
         "k",
+        "maskfeat_rate_anchor",
+        "maskfeat_rate_learner",
+        "n_embed",
+        "n_layers",
+        "n_layers_cls",
+        "n_proj",
+        "sim_function",
+        "sublime_bootstrap_interval",
+        "sublime_bootstrap_tau",
         "sublime_max_dense",
         "type_learner",
-        "hidden_dim",
         "use_phi",
     }),
 }
@@ -138,6 +155,8 @@ SHARED_FAIRU_CONFIG_KEYS = frozenset({
     "tau",
     "fairu_tau",       # legacy alias used by older PROSE configs
     "use_phi",
+    "sfs_scope",
+    "threshold_scope",
 })
 
 FAIR_MODES = {
@@ -182,6 +201,9 @@ PAPER_FIXED_VALUES = {
 # GCN probes in the manuscript.  Keep the value centralized for every strict
 # preflight path (train.py, tuning, and release validation).
 PAPER_ENTROPY_RUNS = 3
+PAPER_BETA_GRID = (0.01, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 0.95)
+PAPER_OFFSET_GRID = (0.0, 0.1, 0.2, 0.3, 0.5, 0.8)
+PAPER_LABEL_RATIO_GRID = (0.8, 0.6, 0.4, 0.2)
 
 # ``paper_strict`` controls the staged execution boundary (backbone first,
 # FairU refinement second).  A separate variant identifier is required for any
@@ -192,11 +214,13 @@ PAPER_ENTROPY_RUNS = 3
 PAPER_VARIANT_IDS = frozenset({
     "main",
     "ungsl_control",
+    "ungsl_beta_sensitivity",
     "ablation_wo_phi",
     "ablation_wo_sfs",
     "ablation_wo_offset",
     "ablation_wo_lfair",
-    "ablation_lfair_only",
+    "ablation_wo_lstruct",
+    "ablation_sfs_all",
     "ablation_per_group_epsilon",
     "ablation_full",
     "ablation_offset_sensitivity",
@@ -212,6 +236,9 @@ PAPER_VARIANT_ALIASES = {
     "un-gsl": "ungsl_control",
     "baseline": "ungsl_control",
     "control": "ungsl_control",
+    "beta_sensitivity": "ungsl_beta_sensitivity",
+    "ungsl_beta_star": "ungsl_beta_sensitivity",
+    "ungsl_beta_*": "ungsl_beta_sensitivity",
     "w_o_phi": "ablation_wo_phi",
     "wo_phi": "ablation_wo_phi",
     "w/o_phi": "ablation_wo_phi",
@@ -221,7 +248,13 @@ PAPER_VARIANT_ALIASES = {
     "wo_offset": "ablation_wo_offset",
     "w_o_lfair": "ablation_wo_lfair",
     "wo_lfair": "ablation_wo_lfair",
-    "lfair_only": "ablation_lfair_only",
+    # Backward-compatible spelling; the DASFAA Table 5 row is w/o Lstruct.
+    "lfair_only": "ablation_wo_lstruct",
+    "ablation_lfair_only": "ablation_wo_lstruct",
+    "w_o_lstruct": "ablation_wo_lstruct",
+    "wo_lstruct": "ablation_wo_lstruct",
+    "sfs_all": "ablation_sfs_all",
+    "sfs_(all)": "ablation_sfs_all",
     "per_group_epsilon": "ablation_per_group_epsilon",
     "per-group_epsilon": "ablation_per_group_epsilon",
     "offset_sensitivity": "ablation_offset_sensitivity",
@@ -260,7 +293,7 @@ def paper_variant_kind(value: object) -> str:
         return "unspecified"
     if variant == "main":
         return "main"
-    if variant == "ungsl_control":
+    if variant in {"ungsl_control", "ungsl_beta_sensitivity"}:
         return "control"
     return "ablation"
 
@@ -282,6 +315,7 @@ def _strict_component_overrides(values: Mapping[str, object]) -> bool:
         "delta_eps": 0.2,
         "use_phi": True,
         "fair_mode": "default",
+        "sfs_scope": "same",
         "class_weight_strength": 0.0,
     }
     for key, target in expected.items():
@@ -389,11 +423,25 @@ def semantic_config_errors(
         if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
             errors.append(f"{key} must be a positive integer")
 
-    for key in ("k", "anchor_num", "num_anchors", "max_iter",
-                "sublime_max_dense", "graph_learn_num_pers"):
+    for key in (
+        "k", "anchor_num", "num_anchors", "max_iter",
+        "sublime_max_dense", "graph_learn_num_pers",
+        "paper_square_max_nodes", "n_embed", "n_layers",
+        "n_layers_cls", "n_proj",
+    ):
         require_positive_int(key)
     for key in ("graph_learn_topk", "graph_learn_topk2"):
         require_positive_int(key)
+
+    def require_nonnegative_int(key: str) -> None:
+        if key not in values or values.get(key) is None:
+            return
+        raw = values.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            errors.append(f"{key} must be a nonnegative integer")
+
+    for key in ("contrast_batch_size", "sublime_bootstrap_interval"):
+        require_nonnegative_int(key)
 
     stage_ks = values.get("stage_ks")
     if stage_ks is not None:
@@ -426,9 +474,30 @@ def semantic_config_errors(
     for key in (
         "fusion_ratio", "emb_fusion_ratio", "anchor_adj_fusion_ratio",
         "graph_skip_conn", "update_adj_ratio", "dropedge_rate",
-        "dae_mask_ratio",
+        "dae_mask_ratio", "dropout_adj", "dropout_cls", "dropedge_cls",
+        "maskfeat_rate_anchor", "maskfeat_rate_learner",
+        "sublime_bootstrap_tau",
     ):
         require_unit_interval(key)
+
+    if "contrastive_temperature" in values:
+        raw_temperature = values["contrastive_temperature"]
+        if (
+            isinstance(raw_temperature, bool)
+            or not isinstance(raw_temperature, Real)
+            or not math.isfinite(float(raw_temperature))
+            or float(raw_temperature) <= 0.0
+        ):
+            errors.append("contrastive_temperature must be a finite number > 0")
+
+    if "sfs_scope" in values and values["sfs_scope"] not in {"same", "all"}:
+        errors.append("sfs_scope must be 'same' or 'all'")
+    if "threshold_scope" in values \
+            and values["threshold_scope"] not in {"node", "group"}:
+        errors.append("threshold_scope must be 'node' or 'group'")
+    if "skip_graph_learning" in values \
+            and not isinstance(values["skip_graph_learning"], bool):
+        errors.append("skip_graph_learning must be a JSON boolean")
 
     wrong_backbone = sorted(
         key for key in keys
@@ -535,23 +604,58 @@ def semantic_config_errors(
                 "paper_strict=true requires integer backbone_pretrain_epochs >= 1"
             )
 
-        # tau and beta are fixed for every strict protocol cell.  The
-        # cross-group offset is fixed for ``main`` and all named components
-        # except the controls whose declared purpose is to remove it.
-        strict_fixed_values = {
-            "tau": PAPER_FIXED_VALUES["tau"],
-            "beta": PAPER_FIXED_VALUES["beta"],
-        }
+        if name == "GRCN" and values.get("skip_graph_learning", False) is not False:
+            errors.append(
+                "paper-strict GRCN requires skip_graph_learning=false; S=A is "
+                "an observed-graph control, not GRCN graph learning"
+            )
+
+        # PROSE and scalable IDGL normally use an [N,R] anchor matrix.  The
+        # strict paper path first expands their native message passing to the
+        # induced N x N structure, so an explicit memory bound is mandatory.
+        # Never exchange a failed strict run for the non-strict rectangular
+        # approximation merely to keep a schedule alive.
+        raw_square_limit = values.get("paper_square_max_nodes", 5000)
+        square_limit_is_valid = (
+            not isinstance(raw_square_limit, bool)
+            and isinstance(raw_square_limit, int)
+            and raw_square_limit >= 1
+        )
+        uses_induced_square = name == "PROSE"
+        if name == "IDGL":
+            raw_scalable = values.get("scalable_run")
+            uses_induced_square = (
+                raw_scalable if isinstance(raw_scalable, bool)
+                else n_nodes is not None and n_nodes > 3000
+            )
+        if (
+            uses_induced_square and square_limit_is_valid
+            and n_nodes is not None and n_nodes > raw_square_limit
+        ):
+            errors.append(
+                f"paper-strict {name} needs the induced {n_nodes} x {n_nodes} "
+                f"square structure, which exceeds paper_square_max_nodes="
+                f"{raw_square_limit}; provide sufficient memory with an explicit "
+                "higher limit or label the run as a non-strict anchor control"
+            )
+
+        # Tau is fixed for every strict cell.  Beta is fixed except in the
+        # Section 6.3 UnGSL-beta* control, whose declared purpose is to compare
+        # the paper's eight-value validation grid.  The cross-group offset is
+        # fixed for main and its component ablations except declared controls.
+        strict_fixed_values = {"tau": PAPER_FIXED_VALUES["tau"]}
+        if variant != "ungsl_beta_sensitivity":
+            strict_fixed_values["beta"] = PAPER_FIXED_VALUES["beta"]
         if variant in {None, "main", "ablation_full", "ablation_wo_phi",
                        "ablation_wo_sfs", "ablation_wo_lfair",
-                       "ablation_lfair_only", "ablation_per_group_epsilon"}:
+                       "ablation_wo_lstruct", "ablation_sfs_all",
+                       "ablation_per_group_epsilon"}:
             strict_fixed_values["delta_eps"] = PAPER_FIXED_VALUES["delta_eps"]
-        elif variant == "ungsl_control" or variant == "ablation_wo_offset":
-            # Checked below against the declared variant intervention.
-            pass
-        elif variant == "ablation_offset_sensitivity":
-            # Exploratory offset sweeps intentionally vary this value while
-            # retaining all other strict-stage guarantees.
+        elif variant in {
+            "ungsl_control", "ungsl_beta_sensitivity", "ablation_wo_offset",
+            "ablation_offset_sensitivity",
+        }:
+            # Checked below against the declared control/ablation intervention.
             pass
         for key, expected in strict_fixed_values.items():
             raw = values.get(key, expected)
@@ -579,12 +683,20 @@ def semantic_config_errors(
         # alias.  Resolve the same precedence as the runtime module and reject
         # a strict config that would silently disable either paper component.
         raw_sfs = _effective_sfs(values)
-        if variant not in {"ungsl_control", "ablation_wo_sfs"} \
-                and raw_sfs is not True:
+        if variant not in {
+            "ungsl_control", "ungsl_beta_sensitivity", "ablation_wo_sfs",
+        } and raw_sfs is not True:
             errors.append("paper-strict use_sfs must be enabled for this variant")
-        if variant not in {"ungsl_control", "ablation_wo_phi"} \
-                and values.get("use_phi", True) is not True:
+        if variant not in {
+            "ungsl_control", "ungsl_beta_sensitivity", "ablation_wo_phi",
+        } and values.get("use_phi", True) is not True:
             errors.append("paper-strict use_phi must be enabled for this variant")
+        expected_sfs_scope = "all" if variant == "ablation_sfs_all" else "same"
+        if values.get("sfs_scope", "same") != expected_sfs_scope:
+            errors.append(
+                f"paper-strict {variant or 'main'} requires "
+                f"sfs_scope='{expected_sfs_scope}'"
+            )
 
         mode = values.get("fair_mode", "default")
         if mode != "default":
@@ -592,7 +704,7 @@ def semantic_config_errors(
         # Require the exact intervention promised by each checked-in Table 5
         # marker.  This makes a result's label auditable instead of trusting a
         # free-form method name in a schedule.
-        if variant == "ungsl_control":
+        if variant in {"ungsl_control", "ungsl_beta_sensitivity"}:
             raw_offset = values.get("delta_eps", 0.0)
             if (
                 isinstance(raw_offset, bool)
@@ -600,15 +712,37 @@ def semantic_config_errors(
                 or not math.isfinite(float(raw_offset))
                 or abs(float(raw_offset)) > 1e-12
             ):
-                errors.append("ungsl_control requires delta_eps=0")
+                errors.append(f"{variant} requires delta_eps=0")
             if raw_sfs is not False:
-                errors.append("ungsl_control requires use_sfs=false")
+                errors.append(f"{variant} requires use_sfs=false")
             if values.get("use_phi", False) is not False:
-                errors.append("ungsl_control requires use_phi=false")
+                errors.append(f"{variant} requires use_phi=false")
             for key in ("fair_alpha_sp", "fair_alpha_eo", "fair_alpha_struct"):
                 raw = values.get(key, 0.0)
-                if isinstance(raw, bool) or not isinstance(raw, Real) or abs(float(raw)) > 1e-12:
-                    errors.append(f"ungsl_control requires {key}=0")
+                if (
+                    isinstance(raw, bool) or not isinstance(raw, Real)
+                    or not math.isfinite(float(raw)) or abs(float(raw)) > 1e-12
+                ):
+                    errors.append(f"{variant} requires {key}=0")
+            if variant == "ungsl_beta_sensitivity":
+                dataset = str(values.get("dataset", "")).lower()
+                dataset = dataset.replace("-", "").replace("_", "")
+                if name != "GRCN" or dataset not in {"credita", "germana", "syn2"}:
+                    errors.append(
+                        "paper Section 6.3 UnGSL-beta* uses GRCN on CreditA, "
+                        "GermanA, and Syn-2 only"
+                    )
+                raw_beta = values.get("beta")
+                if (
+                    isinstance(raw_beta, bool) or not isinstance(raw_beta, Real)
+                    or not math.isfinite(float(raw_beta))
+                    or not any(abs(float(raw_beta) - allowed) <= 1e-12
+                               for allowed in PAPER_BETA_GRID)
+                ):
+                    errors.append(
+                        "paper Section 6.3 beta must be one of "
+                        "0.01, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, and 0.95"
+                    )
         elif variant == "ablation_wo_phi" and values.get("use_phi", True) is not False:
             errors.append("ablation_wo_phi requires use_phi=false")
         elif variant == "ablation_wo_sfs" and raw_sfs is not False:
@@ -618,6 +752,25 @@ def semantic_config_errors(
             if isinstance(raw_offset, bool) or not isinstance(raw_offset, Real) \
                     or abs(float(raw_offset)) > 1e-12:
                 errors.append("ablation_wo_offset requires delta_eps=0")
+        elif variant == "ablation_offset_sensitivity":
+            dataset = str(values.get("dataset", "")).lower()
+            dataset = dataset.replace("-", "").replace("_", "")
+            if name != "GRCN" or dataset not in {"credita", "syn2"}:
+                errors.append(
+                    "paper Section 6.9 offset sensitivity uses GRCN on CreditA "
+                    "and Syn-2 only"
+                )
+            raw_offset = values.get("delta_eps")
+            if (
+                isinstance(raw_offset, bool) or not isinstance(raw_offset, Real)
+                or not math.isfinite(float(raw_offset))
+                or not any(abs(float(raw_offset) - allowed) <= 1e-12
+                           for allowed in PAPER_OFFSET_GRID)
+            ):
+                errors.append(
+                    "paper Section 6.9 delta_eps must be one of "
+                    "0, 0.1, 0.2, 0.3, 0.5, and 0.8"
+                )
         elif variant == "ablation_wo_lfair":
             for key in ("fair_alpha_sp", "fair_alpha_eo"):
                 raw = values.get(key, 0.0)
@@ -628,7 +781,7 @@ def semantic_config_errors(
                     or abs(float(raw)) > 1e-12
                 ):
                     errors.append(f"ablation_wo_lfair requires {key}=0")
-        elif variant == "ablation_lfair_only":
+        elif variant == "ablation_wo_lstruct":
             raw = values.get("fair_alpha_struct", 0.0)
             if (
                 isinstance(raw, bool)
@@ -636,13 +789,19 @@ def semantic_config_errors(
                 or not math.isfinite(float(raw))
                 or abs(float(raw)) > 1e-12
             ):
-                errors.append("ablation_lfair_only requires fair_alpha_struct=0")
+                errors.append("ablation_wo_lstruct requires fair_alpha_struct=0")
+        elif variant == "ablation_sfs_all":
+            if raw_sfs is not True:
+                errors.append("ablation_sfs_all requires use_sfs=true")
+            if values.get("sfs_scope") != "all":
+                errors.append("ablation_sfs_all requires sfs_scope='all'")
         elif variant == "ablation_per_group_epsilon":
             if values.get("threshold_scope", "node") != "group":
                 errors.append("ablation_per_group_epsilon requires threshold_scope='group'")
         elif variant in {"main", "ablation_full", "ablation_wo_phi",
                          "ablation_wo_sfs", "ablation_wo_lfair",
-                         "ablation_lfair_only", "ablation_per_group_epsilon"}:
+                         "ablation_wo_lstruct", "ablation_sfs_all",
+                         "ablation_per_group_epsilon"}:
             if variant != "ablation_wo_offset":
                 raw_offset = values.get("delta_eps", PAPER_FIXED_VALUES["delta_eps"])
                 if isinstance(raw_offset, bool) or not isinstance(raw_offset, Real) \
@@ -651,9 +810,9 @@ def semantic_config_errors(
                         f"{variant} requires delta_eps={PAPER_FIXED_VALUES['delta_eps']:g}"
                     )
 
-        if variant == "ungsl_control":
+        if variant in {"ungsl_control", "ungsl_beta_sensitivity"}:
             if values.get("threshold_scope", "node") != "node":
-                errors.append("ungsl_control requires threshold_scope='node'")
+                errors.append(f"{variant} requires threshold_scope='node'")
         elif variant not in {"ablation_per_group_epsilon"} \
                 and values.get("threshold_scope", "node") != "node":
             errors.append("strict node-epsilon variants require threshold_scope='node'")
@@ -672,6 +831,10 @@ def semantic_config_errors(
                     f"paper-strict {key} must be 0 (legacy auxiliary losses are disabled)"
                 )
 
+        raw_ratio_seed = values.get("minority_ratio_seed", 42)
+        if isinstance(raw_ratio_seed, bool) or not isinstance(raw_ratio_seed, int):
+            errors.append("minority_ratio_seed must be an integer")
+
         raw_minority_ratio = values.get("minority_label_ratio", 1.0)
         if (
             isinstance(raw_minority_ratio, bool)
@@ -682,10 +845,20 @@ def semantic_config_errors(
         ):
             errors.append("minority_label_ratio must be a finite number in (0, 1]")
         elif float(raw_minority_ratio) < 1.0 - 1e-12:
-            errors.append(
-                "paper-strict runs cannot use minority_label_ratio < 1; "
-                "export the intended fixed split instead"
-            )
+            ratio = float(raw_minority_ratio)
+            dataset = str(values.get("dataset", "")).lower()
+            dataset = dataset.replace("-", "").replace("_", "")
+            if name != "GRCN" or dataset not in {"credita", "syn2"}:
+                errors.append(
+                    "paper Section 6.10 label-ratio runs use GRCN on CreditA "
+                    "and Syn-2 only"
+                )
+            if not any(abs(ratio - allowed) <= 1e-12
+                       for allowed in PAPER_LABEL_RATIO_GRID):
+                errors.append(
+                    "paper Section 6.10 minority_label_ratio must be one of "
+                    "0.8, 0.6, 0.4, and 0.2"
+                )
 
     mode = values.get("fair_mode", "default")
     if "fair_mode" in allowed and mode not in FAIR_MODES[name]:

@@ -3,12 +3,12 @@
   "artifact_type": "paper_protocol_manifest",
   "table": "Table 2",
   "paper": {
-    "venue": "WSDM 2027",
+    "venue": "DASFAA 2027",
     "method": "FairU-GSL",
     "reported_scale": "0-100 percentage points",
     "reported_summary": "mean +/- std over five seeds",
-    "formal_algorithm_box": false,
-    "pseudocode_note": "The repository pseudocode is a derived transcription of Eqs. (1)-(15) and the surrounding prose; the PDF does not label a formal Algorithm 1."
+    "formal_algorithm_box": true,
+    "pseudocode_note": "The DASFAA manuscript contains formal Algorithm 1; repository pseudocode and stage contracts must remain consistent with it."
   },
   "status": "protocol_with_reference_values",
   "warning": "This manifest does not assert that the checked-in source produced the manuscript numbers. The exact source commit, resolved configs, logs, caches, and seed outputs must be attached before claiming exact reproduction.",
@@ -41,17 +41,25 @@
       "paper_strict": true,
       "freeze_backbone": true,
       "backbone_pretrain_epochs": 200,
-      "paper_strict": true,
-      "stage1_objective": "standard unweighted cross-entropy on labeled training nodes",
+      "stage1_objective": "native backbone objective; SUBLIME uses label-free two-view NT-Xent with structure bootstrapping",
       "stage2_objective": "CE + alpha(t) * (alpha1*L_SP + alpha2*L_EO + alpha3*L_struct)",
       "pretrain_note": "The paper specifies that S and U are frozen during FairU optimization but does not print the stage-1 epoch budget; 200 is an explicit protocol assumption and must be replaced if the historical run used another value.",
       "budget_status": "assumption_not_recovered"
+    },
+    "strict_structure_contract": {
+      "normalization": "N(B)=D_B^-1/2(B+I)D_B^-1/2 without an extra symmetrization",
+      "grcn": "skip_graph_learning=false; S=A is only an explicitly non-strict observed-graph control",
+      "anchor_backbones": "PROSE and scalable IDGL exactly expand row_normalized(R) @ column_normalized(R).T before FairU and normalization",
+      "anchor_square_max_nodes": 5000,
+      "overflow_policy": "fail fast; never silently substitute rectangular-anchor refinement",
+      "feasibility_note": "The 43 feasible cells are manuscript-reported historical cells, not a claim that every strict configuration fits the default memory limit."
     },
     "fairu_fixed": {
       "tau": 2.0,
       "beta": 0.1,
       "delta_eps": 0.2,
       "stochastic_floor_sampling": true,
+      "sfs_scope": "same",
       "edge_local_phi": true,
       "fair_alpha_sp": 1.0,
       "fair_alpha_eo": 1.0,
@@ -66,7 +74,7 @@
     },
     "feature_policy": {
       "sensitive_in_predictor": false,
-      "table1_feature_count_note": "Table 1 #Feat is the benchmark schema count; predictor X excludes G, yielding 17/12/26 for BailA/CreditA/GermanA.",
+      "table1_feature_count_note": "Current Table 1 #Feat is the post-exclusion predictor dimension: 95/17/12/26/265/276/48/48 for NBA/BailA/CreditA/GermanA/Pokec_n/Pokec_z/Syn-1/Syn-2; G is never in X.",
       "split_seed": 20
     },
     "baseline_overrides": {
@@ -103,7 +111,8 @@
     ],
     "required_result_fields": ["acc", "auc", "f1", "sp", "eo", "seed", "selected_epoch", "evaluation_split"],
     "reference_csv": "protocol/table2_reference.csv",
-    "raw_result_input_for_table3": "protocol/table3_input_template.csv"
+    "raw_result_input_for_section_6_4": "protocol/table3_input_template.csv",
+    "statistical_analysis_note": "The input-template and analyzer filenames are retained for compatibility; Wilcoxon/Holm belongs to Section 6.4, while Table 3 is the controlled UnGSL-beta* comparison."
   },
   "cells": [
     {"dataset": "NBA", "backbone": "GRCN", "status": "feasible"},

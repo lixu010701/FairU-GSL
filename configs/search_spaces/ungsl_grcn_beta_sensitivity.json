@@ -1,0 +1,18 @@
+{
+  "backbone": "GRCN",
+  "description": "Section 6.3 UnGSL-beta* control: select beta only by the mean validation score over five seeds on CreditA, GermanA, or Syn-2. This is not the FairU-GSL main protocol and does not synthesize the missing historical validation curves.",
+  "fixed_parameters": {
+    "paper_variant": "ungsl_beta_sensitivity",
+    "delta_eps": 0.0,
+    "use_sfs": false,
+    "sfs_scope": "same",
+    "use_phi": false,
+    "fair_alpha_sp": 0.0,
+    "fair_alpha_eo": 0.0,
+    "fair_alpha_struct": 0.0,
+    "entropy_runs": 3
+  },
+  "parameters": {
+    "beta": [0.01, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 0.95]
+  }
+}

@@ -28,6 +28,8 @@ if _BACKBONE_DIR not in sys.path:
 
 from graph_learners import Stage_GNN_learner
 from model import GCN_Sparse, Anchor_GCL
+from gcn import normalize_paper_adj
+from FairUnGSLmodule import FairUnGSL as _SquareFairUnGSL
 from utils import (get_feat_mask, split_batch, normalize, torch_sparse_eye,
                    compute_anchor_adj, add_graph_degree_loss)
 
@@ -186,6 +188,17 @@ class FairPROSE(nn.Module):
 
         self.n_nodes = n_nodes
         self.device = device
+        self.paper_strict = bool(conf.get('paper_strict', False))
+        self.paper_square_max_nodes = int(conf.get('paper_square_max_nodes', 5000))
+        if self.paper_strict and self.n_nodes > self.paper_square_max_nodes:
+            raise ValueError(
+                f"PROSE paper_strict requires the exact square S induced by its "
+                f"anchor operator; n_nodes={self.n_nodes} exceeds the explicit "
+                f"paper_square_max_nodes={self.paper_square_max_nodes}. The native "
+                f"rectangular FairU shortcut is not the paper operator. Provide "
+                f"enough memory and raise the limit deliberately, or run a clearly "
+                f"labelled non-strict anchor approximation."
+            )
 
         # --- PROSE hyperparameters ---
         self.anchor_num = conf.get('anchor_num', min(700, n_nodes // 2))
@@ -260,10 +273,17 @@ class FairPROSE(nn.Module):
             'fair_mode': self.fair_mode,
             'delta_eps_init': conf.get('delta_eps_init', 0.0),
             'threshold_scope': conf.get('threshold_scope', 'node'),
+            'sfs_scope': conf.get('sfs_scope', 'same'),
         }
 
-        print(f"  Using FairAnchorUnGSL (anchor_num={self.anchor_num}, fair_mode={self.fair_mode})")
-        self.fair_ungsl = FairAnchorUnGSL(n_nodes, entropy, sensitive, fair_conf, device)
+        if self.paper_strict:
+            print("  Using exact square PROSE operator + FairUnGSL")
+            self.fair_ungsl = _SquareFairUnGSL(
+                n_nodes, entropy, sensitive, fair_conf, device
+            )
+        else:
+            print(f"  Using non-strict FairAnchorUnGSL (anchor_num={self.anchor_num}, fair_mode={self.fair_mode})")
+            self.fair_ungsl = FairAnchorUnGSL(n_nodes, entropy, sensitive, fair_conf, device)
 
         # Persist the bootstrapped anchor graph so checkpoint restoration does
         # not combine selected-epoch weights with a later epoch's structure.
@@ -286,7 +306,6 @@ class FairPROSE(nn.Module):
         # Strict FairU prediction uses the refined structure as its only
         # message-passing view.  PROSE's observed-anchor interpolation remains
         # available for legacy/joint runs.
-        self.paper_strict = bool(conf.get('paper_strict', False))
         self._stage = 'fairu'
         self._fairu_enabled = True
         self._last_backbone_structure = None
@@ -415,6 +434,30 @@ class FairPROSE(nn.Module):
         # rewritten by the legacy D/F ablation branches below.
         raw_node_anchor_adj = node_anchor_adj
 
+        if self.paper_strict:
+            # anchor_mp in PROSE computes exactly
+            #   S = row_normalize(R) @ column_normalize(R).T.
+            # Materialize that induced N x N backbone structure *before* FairU;
+            # refining R first and expanding afterwards is a different operator.
+            raw_square = compute_anchor_adj(raw_node_anchor_adj)
+            self._last_backbone_structure = raw_square
+            self._last_backbone_anchor = raw_node_anchor_adj
+            self._last_anchor_nodes_idx = anchor_nodes_idx
+            # PROSE's own stage-1 contrastive view still uses its native learner
+            # representation; the predictor and FairU loss use the square S.
+            self._last_node_anchor_adj = raw_node_anchor_adj
+            self._structure_reference = adj
+            refined = (
+                self.fair_ungsl(raw_square)
+                if self._fairu_enabled else raw_square
+            )
+            normalized = normalize_paper_adj(refined)
+            output = self._classify_square(x, normalized)
+            self._degree_loss = add_graph_degree_loss(
+                raw_square, self.anchor_weight
+            )
+            return output, refined, refined
+
         # 3. FairUnGSL refinement on [N, anchor_num].  Stage one bypasses the
         # refinement so the learned anchor graph S is produced by PROSE alone.
         if not self._fairu_enabled:
@@ -458,6 +501,20 @@ class FairPROSE(nn.Module):
         else:
             self._degree_loss = torch.tensor(0.0, device=x.device)
             return output, node_anchor_adj_fair, node_anchor_adj_fair
+
+    def _classify_square(self, x, normalized_adj):
+        """Reuse PROSE's predictor weights with the paper's square N(B)."""
+        h = x
+        encoders = self.classifier.graph_encoders
+        for encoder in encoders[:-1]:
+            h = encoder(h, normalized_adj, anchor_mp=False, batch_norm=False)
+            if encoder.bn is not None:
+                h = encoder.bn(h)
+            h = F.relu(h)
+            h = F.dropout(h, self.classifier.dropout, training=self.training)
+        return encoders[-1](
+            h, normalized_adj, anchor_mp=False, batch_norm=False
+        )
 
     def _classify_with_fusion(self, x, node_anchor_adj):
         """Classification using anchor message passing fused with original adj."""
@@ -532,9 +589,15 @@ class FairPROSE(nn.Module):
         else:
             x_v2 = x
 
-        z2, _ = self.contrastive(
-            x_v2, self._last_node_anchor_adj, anchor_mp=True, batch_norm=False
-        )
+        if self.paper_strict:
+            learner_view = normalize_paper_adj(self._last_backbone_structure)
+            z2, _ = self.contrastive(
+                x_v2, learner_view, anchor_mp=False, batch_norm=False
+            )
+        else:
+            z2, _ = self.contrastive(
+                x_v2, self._last_node_anchor_adj, anchor_mp=True, batch_norm=False
+            )
 
         # Compute contrastive loss (with batching if configured)
         if self.contrast_batch_size:
@@ -593,10 +656,19 @@ class FairPROSE(nn.Module):
             for parameter in self.contrastive.parameters():
                 parameter.requires_grad_(False)
         self.graph_learner.eval()
-        previous = getattr(self, '_last_backbone_structure', None)
-        self._learned_anchor_cache = (
-            previous.detach() if previous is not None else None
-        )
+        previous_anchor = getattr(self, '_last_backbone_anchor', None)
+        previous_square = getattr(self, '_last_backbone_structure', None)
+        if self.paper_strict:
+            self._learned_anchor_cache = (
+                previous_anchor.detach() if previous_anchor is not None else None
+            )
+            self._frozen_square_structure = (
+                previous_square.detach() if previous_square is not None else None
+            )
+        else:
+            self._learned_anchor_cache = (
+                previous_square.detach() if previous_square is not None else None
+            )
         self._freeze_structure = True
 
     def unfreeze_backbone(self):
@@ -607,10 +679,14 @@ class FairPROSE(nn.Module):
                 parameter.requires_grad_(True)
         self._freeze_structure = False
         self._learned_anchor_cache = None
+        self._frozen_square_structure = None
         self._last_backbone_structure = None
+        self._last_backbone_anchor = None
 
     @property
     def frozen_structure(self):
+        if self.paper_strict:
+            return getattr(self, '_frozen_square_structure', None)
         return getattr(self, '_learned_anchor_cache', None)
 
     @property

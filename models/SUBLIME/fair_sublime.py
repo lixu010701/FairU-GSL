@@ -279,12 +279,18 @@ class CosineMetric(nn.Module):
 # ------------------------------------------------------------
 
 class FGP(nn.Module):
+    _NONLINEARITIES = {
+        'elu_plus_one': lambda adj: F.elu(adj) + 1,
+    }
+
     def __init__(self, n, nonlinear=None, init_adj=None):
         super().__init__()
         self.Adj = nn.Parameter(torch.FloatTensor(n, n))
-        self.nonlinear = lambda adj: F.elu(adj) + 1
-        if nonlinear is not None:
-            self.nonlinear = eval(nonlinear)
+        activation = 'elu_plus_one' if nonlinear is None else nonlinear
+        if not isinstance(activation, str) or activation not in self._NONLINEARITIES:
+            supported = ', '.join(sorted(self._NONLINEARITIES))
+            raise ValueError(f'Unsupported FGP nonlinear: {nonlinear!r}; choose from: {supported}')
+        self.nonlinear = self._NONLINEARITIES[activation]
         if init_adj is not None:
             self.Adj.data.copy_(init_adj)
 
@@ -740,9 +746,11 @@ class FairSublimeModel(nn.Module):
         t = type_learner.lower()
         if t == 'fgp':
             learner = FGP(n_nodes)
-            if features_cpu is None:
-                raise ValueError("FGP learner requires features_cpu for init.")
-            learner.reset_parameters(features_cpu, k, sim_function, 6)
+            # The shared FairU constructor receives features only at forward
+            # time.  In that case FairSUBLIME performs this same kNN reset on
+            # the first forward, before any optimization or checkpointing.
+            if features_cpu is not None:
+                learner.reset_parameters(features_cpu, k, sim_function, 6)
             return learner
         if t == 'mlp':
             return MLPLearner(n_layers=2, isize=n_feat, k=k, i=6,
@@ -914,87 +922,14 @@ class FairSublimeStage2Head(nn.Module):
 # Paper runner
 # ---------------------------------------------------------------------------
 
-class _TorchTopKLearner(nn.Module):
-    """Dependency-free SUBLIME-style similarity learner.
-
-    SUBLIME's learner is an encoder followed by cosine similarity and a top-k
-    graph.  For small graphs we retain the full differentiable matrix.  For a
-    larger graph the same score is evaluated only on the observed candidate
-    edges and returned as COO; this avoids ever allocating an ``N x N``
-    matrix and makes the chosen scaling branch explicit in run metadata.
-    """
-
-    def __init__(self, n_feat, hidden, k=30, max_dense_nodes=5000):
-        super().__init__()
-        self.k = int(k)
-        self.max_dense_nodes = int(max_dense_nodes)
-        self.encoder = nn.Sequential(
-            nn.Linear(n_feat, hidden), nn.ReLU(), nn.Linear(hidden, hidden)
-        )
-
-    def _dense(self, z):
-        n = z.shape[0]
-        sim = z @ z.t()
-        keep = min(max(self.k + 1, 1), n)
-        vals, cols = sim.topk(keep, dim=1)
-        rows = torch.arange(n, device=z.device).view(-1, 1).expand_as(cols)
-        out = torch.zeros_like(sim)
-        out[rows, cols] = vals
-        out = torch.relu((out + out.t()) * 0.5)
-        return out
-
-    def _candidate_sparse(self, z, candidate):
-        if candidate.is_sparse:
-            c = candidate.coalesce()
-            rows, cols = c.indices()[0].long(), c.indices()[1].long()
-        else:
-            rows, cols = candidate.nonzero(as_tuple=True)
-        if rows.numel() == 0:
-            return torch.sparse_coo_tensor(
-                torch.empty((2, 0), dtype=torch.long, device=z.device),
-                torch.empty((0,), dtype=z.dtype, device=z.device),
-                (z.shape[0], z.shape[0]), device=z.device).coalesce()
-        score = (z[rows] * z[cols]).sum(dim=1)
-        # Keep top-k candidates per recipient.  Sorting by a stable composite
-        # key makes ties deterministic across CPU/CUDA implementations.
-        selected_rows, selected_cols, selected_vals = [], [], []
-        for i in range(z.shape[0]):
-            where = torch.nonzero(rows == i, as_tuple=False).flatten()
-            if where.numel() == 0:
-                continue
-            kk = min(self.k + 1, where.numel())
-            v, p = torch.topk(score[where], kk)
-            selected_rows.append(rows[where[p]])
-            selected_cols.append(cols[where[p]])
-            selected_vals.append(torch.relu(v))
-        if not selected_rows:
-            idx = torch.empty((2, 0), dtype=torch.long, device=z.device)
-            val = torch.empty((0,), dtype=z.dtype, device=z.device)
-        else:
-            rr = torch.cat(selected_rows)
-            cc = torch.cat(selected_cols)
-            vv = torch.cat(selected_vals)
-            # Symmetrize exactly as the dense path, while preserving gradients.
-            idx = torch.cat([torch.stack([rr, cc]), torch.stack([cc, rr])], dim=1)
-            val = torch.cat([vv, vv]) * 0.5
-        return torch.sparse_coo_tensor(idx, val, (z.shape[0], z.shape[0]),
-                                       device=z.device).coalesce()
-
-    def forward(self, x, candidate_adj=None):
-        z = F.normalize(self.encoder(x), p=2, dim=-1)
-        if z.shape[0] <= self.max_dense_nodes or candidate_adj is None:
-            return self._dense(z)
-        return self._candidate_sparse(z, candidate_adj)
-
-
 class FairSUBLIME(nn.Module):
-    """End-to-end SUBLIME + FairU-GSL runner.
+    """SUBLIME + FairU-GSL using the ported GCL and global top-k learners.
 
-    The class exposes the same parameter-group contract as the other five
-    backbones, so ``train.py`` can run all six paper columns through one
-    protocol.  The learned SUBLIME structure and entropy vector are inputs to
-    the FairU module; the latter owns only the per-recipient epsilon/lambda
-    parameters described in the paper.
+    Stage one is label-free SUBLIME training: a learner view and an anchor view
+    are encoded by the shared :class:`GCL`, optimized by symmetric NT-Xent, and
+    followed by the original structure-bootstrapping update.  Stage two freezes
+    the learned square structure and applies only the paper's FairU objective.
+    No observed-candidate top-k shortcut is used.
     """
 
     def __init__(self, n_nodes, n_feat, n_class, entropy, sensitive, conf,
@@ -1004,14 +939,43 @@ class FairSUBLIME(nn.Module):
         self.device_name = str(device)
         self.n_feat = int(n_feat)
         self.n_class = int(n_class)
+        self.paper_strict = bool(conf.get('paper_strict', False))
         hidden = int(conf.get('n_hidden', conf.get('hidden_dim', 64)))
         dropout = float(conf.get('dropout', 0.5))
         self.sublime_max_dense = int(conf.get('sublime_max_dense', 5000))
-        self.graph_learner = _TorchTopKLearner(
-            n_feat, hidden, k=int(conf.get('k', 30)),
-            max_dense_nodes=self.sublime_max_dense,
+        self.sparse = self.n_nodes > self.sublime_max_dense
+        if self.sparse and not _HAS_DGL:
+            raise ImportError(
+                "SUBLIME global sparse top-k/message passing requires DGL. "
+                "Install a DGL build matching PyTorch/CUDA; the former "
+                "observed-candidate fallback is intentionally unavailable."
+            )
+        self.type_learner = str(conf.get('type_learner', 'mlp')).lower()
+        if self.sparse and self.type_learner == 'fgp':
+            raise ValueError("SUBLIME sparse mode supports 'mlp' or 'att', not dense FGP")
+        self.k = int(conf.get('k', 30))
+        self.sim_function = str(conf.get('sim_function', 'cosine'))
+        self.sublime = FairSublimeModel(
+            n_feat=n_feat,
+            n_hidden=hidden,
+            n_embed=int(conf.get('n_embed', hidden)),
+            n_proj=int(conf.get('n_proj', 64)),
+            n_class=n_class,
+            n_layers=int(conf.get('n_layers', 2)),
+            n_layers_cls=int(conf.get('n_layers_cls', 2)),
+            dropout=dropout,
+            dropout_adj=float(conf.get('dropout_adj', 0.25)),
+            dropout_cls=float(conf.get('dropout_cls', dropout)),
+            dropedge_cls=float(conf.get('dropedge_cls', 0.25)),
+            sparse=int(self.sparse),
+            type_learner=self.type_learner,
+            k=self.k,
+            sim_function=self.sim_function,
+            activation_learner=str(conf.get('activation_learner', 'relu')),
+            n_nodes=self.n_nodes,
+            features_cpu=None,
+            device=device,
         )
-        self.classifier = FairGCN(n_feat, hidden, n_class, dropout=dropout)
         fair_conf = {
             'init_value': conf.get('init_value', 0.5),
             'beta': conf.get('beta', 0.1),
@@ -1023,76 +987,176 @@ class FairSUBLIME(nn.Module):
             'fair_mode': conf.get('fair_mode', 'default'),
             'delta_eps_init': conf.get('delta_eps_init', 0.0),
             'threshold_scope': conf.get('threshold_scope', 'node'),
+            'sfs_scope': conf.get('sfs_scope', 'same'),
         }
-        if self.n_nodes > self.sublime_max_dense:
-            self.fair_ungsl = FairSparseUnGSL(
-                self.n_nodes, entropy, sensitive, fair_conf, device=device)
-        else:
-            self.fair_ungsl = FairUnGSL(
-                self.n_nodes, entropy, sensitive, fair_conf, device=device)
-        self._adj_norm_cache = None
+        fair_class = FairSparseUnGSL if self.sparse else FairUnGSL
+        self.fair_ungsl = fair_class(
+            self.n_nodes, entropy, sensitive, fair_conf, device=device
+        )
+        self.sublime.set_ungsl(self.fair_ungsl)
         self._structure_reference = None
         self._last_structure = None
-        self._last_hidden = None
+        self._last_backbone_structure = None
+        self._anchor_structure = None
         self._freeze_structure = bool(conf.get('freeze_backbone', False))
         self._stage = 'fairu'
         self._fairu_enabled = True
-        self._last_backbone_structure = None
+        self._fgp_needs_init = self.type_learner == 'fgp'
+        self.maskfeat_rate_anchor = float(conf.get('maskfeat_rate_anchor', 0.2))
+        self.maskfeat_rate_learner = float(conf.get('maskfeat_rate_learner', 0.2))
+        self.contrastive_temperature = float(conf.get('contrastive_temperature', 0.2))
+        self.contrast_batch_size = int(conf.get(
+            'contrast_batch_size', 1024 if self.sparse else 0
+        ))
+        self.bootstrap_interval = int(conf.get('sublime_bootstrap_interval', 10))
+        self.bootstrap_tau = float(conf.get('sublime_bootstrap_tau', 0.5))
+        if not 0.0 <= self.bootstrap_tau <= 1.0:
+            raise ValueError('sublime_bootstrap_tau must be in [0, 1]')
         self.execution_branch = {
-            'structure_path': 'dense_topk' if self.n_nodes <= self.sublime_max_dense
-                              else 'observed_candidate_topk_sparse',
+            'structure_path': 'global_topk_sparse_dgl' if self.sparse else 'global_topk_dense',
+            'learner': self.type_learner,
+            'stage1_objective': 'label_free_two_view_nt_xent',
+            'contrast_batch_size': self.contrast_batch_size,
+            'bootstrap_interval': self.bootstrap_interval,
+            'bootstrap_tau': self.bootstrap_tau,
             'sublime_max_dense': self.sublime_max_dense,
         }
 
+    @property
+    def classifier(self):
+        return self.sublime.classifier
+
+    @property
+    def graph_learner(self):
+        return self.sublime.graph_learner
+
+    @staticmethod
+    def _to_torch_structure(adj):
+        if _HAS_DGL and isinstance(adj, dgl.DGLGraph):
+            rows, cols = adj.edges()
+            indices = torch.stack([rows.long(), cols.long()], dim=0)
+            return torch.sparse_coo_tensor(
+                indices, adj.edata['w'], (adj.num_nodes(), adj.num_nodes()),
+                device=adj.device,
+            ).coalesce()
+        return adj
+
+    @staticmethod
+    def _to_dgl_structure(adj, device):
+        if not adj.is_sparse:
+            adj = adj.to_sparse()
+        adj = adj.coalesce()
+        indices = adj.indices()
+        graph = dgl.graph(
+            (indices[0], indices[1]), num_nodes=adj.shape[0], device=device
+        )
+        # Do not detach: contrastive and FairU gradients must reach the learner
+        # and gate parameters through DGL message passing.
+        graph.edata['w'] = adj.values()
+        return graph
+
+    def _classifier_view(self, adj):
+        normalized = normalize_paper_adj(adj)
+        if self.sparse:
+            return self._to_dgl_structure(normalized, adj.device)
+        return normalized
+
+    def _initialize_fgp_if_needed(self, x):
+        if self._fgp_needs_init:
+            self.graph_learner.reset_parameters(
+                x.detach().cpu(), self.k, self.sim_function, 6
+            )
+            self._fgp_needs_init = False
+
     def set_stage(self, stage):
-        """Select raw SUBLIME pretraining or FairU refinement."""
         stage = str(stage).lower()
         if stage not in {'backbone', 'fairu'}:
             raise ValueError("stage must be 'backbone' or 'fairu'")
         self._stage = stage
         self._fairu_enabled = stage == 'fairu'
 
-    @staticmethod
-    def _with_loops(adj):
-        n = adj.shape[0]
-        if adj.is_sparse:
-            eye = torch.sparse_coo_tensor(
-                torch.arange(n, device=adj.device).repeat(2, 1),
-                torch.ones(n, device=adj.device), (n, n), device=adj.device)
-            return (adj.coalesce() + eye).coalesce()
-        return adj + torch.eye(n, device=adj.device, dtype=adj.dtype)
-
     def forward(self, x, adj):
-        candidate = adj if self.n_nodes > self.sublime_max_dense else None
+        self._initialize_fgp_if_needed(x)
         if self._freeze_structure:
             self.graph_learner.eval()
-        if self._freeze_structure and getattr(self, '_learned_structure_cache', None) is not None:
-            learned = self._learned_structure_cache
+        cached = getattr(self, '_learned_structure_cache', None)
+        if self._freeze_structure and cached is not None:
+            learned = cached
         else:
-            learned = self.graph_learner(x, candidate)
+            learned = self._to_torch_structure(self.graph_learner(x))
             if self._freeze_structure:
                 self._learned_structure_cache = learned.detach()
-        # SUBLIME learns an undirected similarity structure; FairU then applies
-        # its directed recipient/sender gate before normalization.
+                learned = self._learned_structure_cache
         self._last_backbone_structure = learned
         refined = self.fair_ungsl(learned) if self._fairu_enabled else learned
-        # ``normalize_paper_adj`` implements N(B)=D^{-1/2}(B+I)D^{-1/2}
-        # and therefore owns the single self-loop addition.  Do not call the
-        # historical ``_with_loops`` helper first: doing so would count an
-        # existing diagonal entry twice and change the predictor's operator.
-        norm = (normalize_paper_adj_sparse(refined) if refined.is_sparse
-                else normalize_paper_adj(refined))
-        output = self.classifier(x, norm)
+        output = self.sublime.classifier(x, self._classifier_view(refined))
         self._last_structure = refined
         self._structure_reference = adj
-        self._last_hidden = getattr(self.classifier, '_hidden', None)
         return output, refined, refined
 
+    def compute_contrastive_loss(self, x, adj):
+        """Compute SUBLIME's label-free two-view NT-Xent objective."""
+        self._initialize_fgp_if_needed(x)
+        learned = self._to_torch_structure(self.graph_learner(x))
+        self._last_backbone_structure = learned
+        if self._anchor_structure is None:
+            self._anchor_structure = self._to_torch_structure(adj).detach().clone()
+        anchor = self._anchor_structure
+        learner_view = self._classifier_view(learned)
+        anchor_view = self._classifier_view(anchor)
+        if self.maskfeat_rate_learner:
+            mask, _ = get_feat_mask(x, self.maskfeat_rate_learner)
+            x_learner = x * (1.0 - mask)
+        else:
+            x_learner = x
+        if self.maskfeat_rate_anchor:
+            mask, _ = get_feat_mask(x, self.maskfeat_rate_anchor)
+            x_anchor = x * (1.0 - mask)
+        else:
+            x_anchor = x
+        z_learner, _ = self.sublime.model(
+            x_learner, learner_view, branch='learner'
+        )
+        z_anchor, _ = self.sublime.model(
+            x_anchor, anchor_view, branch='anchor'
+        )
+        if self.contrast_batch_size > 0:
+            batches = split_batch(
+                list(range(x.shape[0])), self.contrast_batch_size
+            )
+            loss = x.new_zeros(())
+            for batch in batches:
+                weight = len(batch) / x.shape[0]
+                loss = loss + weight * GCL.calc_loss(
+                    z_learner[batch], z_anchor[batch],
+                    temperature=self.contrastive_temperature,
+                )
+            return loss
+        return GCL.calc_loss(
+            z_learner, z_anchor, temperature=self.contrastive_temperature
+        )
+
+    def maybe_bootstrap(self, epoch):
+        """Update the anchor after the optimizer step, as in SUBLIME."""
+        if self.bootstrap_interval <= 0:
+            return
+        if (int(epoch) + 1) % self.bootstrap_interval != 0:
+            return
+        learned = getattr(self, '_last_backbone_structure', None)
+        if learned is None or self._anchor_structure is None:
+            raise RuntimeError('SUBLIME bootstrap requested before a learner forward')
+        with torch.no_grad():
+            merged = (
+                self.bootstrap_tau * self._anchor_structure
+                + (1.0 - self.bootstrap_tau) * learned.detach()
+            )
+            self._anchor_structure = merged.coalesce() if merged.is_sparse else merged
+
     def base_parameters(self):
-        return list(self.classifier.parameters())
+        return self.sublime.classifier_parameters()
 
     def graph_parameters(self):
-        return list(self.graph_learner.parameters())
+        return self.sublime.learner_parameters()
 
     def ungsl_parameters(self):
         return self.fair_ungsl.ungsl_parameters()
@@ -1101,14 +1165,15 @@ class FairSUBLIME(nn.Module):
         return self.fair_ungsl.fairness_parameters()
 
     def contrastive_parameters(self):
-        # The end-to-end runner uses the supervised FairU objective in stage 2;
-        # return an empty list so train.py does not create a dead optimizer.
-        return []
+        return self.sublime.cl_parameters()
 
     def freeze_backbone(self):
         for parameter in self.graph_learner.parameters():
             parameter.requires_grad_(False)
+        for parameter in self.sublime.model.parameters():
+            parameter.requires_grad_(False)
         self.graph_learner.eval()
+        self.sublime.model.eval()
         previous = getattr(self, '_last_backbone_structure', None)
         self._learned_structure_cache = (
             previous.detach() if previous is not None else None
@@ -1117,6 +1182,8 @@ class FairSUBLIME(nn.Module):
 
     def unfreeze_backbone(self):
         for parameter in self.graph_learner.parameters():
+            parameter.requires_grad_(True)
+        for parameter in self.sublime.model.parameters():
             parameter.requires_grad_(True)
         self._freeze_structure = False
         self._learned_structure_cache = None

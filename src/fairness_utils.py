@@ -6,6 +6,7 @@ citation networks with constructed sensitive attributes.
 """
 
 import os
+import warnings
 import torch
 import numpy as np
 import pandas as pd
@@ -43,8 +44,8 @@ def load_german(path="dataset/german/", label_number=1000):
     idx_features_labels = pd.read_csv(os.path.join(path, f"{dataset}.csv"))
     header = list(idx_features_labels.columns)
     header.remove("GoodCustomer")
-    # The sensitive attribute is metadata for FairU-GSL only.  It must never
-    # be exposed to the predictor (WSDM '27 Sec. 3.1).
+    # The sensitive attribute is metadata for FairU-GSL only. It must never
+    # be exposed to the predictor; use it only for refinement and evaluation.
     header.remove("Gender")
     header.remove("OtherLoansAtStore")
     header.remove("PurposeOfLoan")
@@ -792,6 +793,7 @@ def construct_sensitive_by_degree(adj, method='median'):
 # Fairness Metrics (aligned with DAB-GNN AAAI 2025 standard)
 # ============================================================
 
+from sklearn.exceptions import UndefinedMetricWarning
 from sklearn.metrics import roc_auc_score, f1_score
 
 
@@ -863,11 +865,16 @@ def compute_fairness_metrics(output, labels, sensitive, mask=None):
         preds = (output > 0).long()
         output_for_auc = output.detach().cpu().numpy()
     else:
-        # Multi-class logits
+        # Class logits, not probabilities.  For binary ROC ranking, the
+        # log-odds margin is monotone-equivalent to softmax(logits)[:, 1].
+        # A raw positive-class logit alone is not: a shared additive shift can
+        # change its ranking while leaving both predictions and probabilities
+        # unchanged.
         preds = output.argmax(dim=1)
-        # For AUC: use probability of class 1
         if output.shape[1] == 2:
-            output_for_auc = output[:, 1].detach().cpu().numpy()
+            output_for_auc = (
+                output[:, 1] - output[:, 0]
+            ).detach().cpu().numpy()
         else:
             output_for_auc = output.detach().cpu().numpy()
 
@@ -876,11 +883,29 @@ def compute_fairness_metrics(output, labels, sensitive, mask=None):
     # Accuracy
     acc = float(np.mean(preds_np == labels_np)) * 100.0
 
-    # AUC-ROC
+    # AUC is undefined when an evaluation subset contains only one class.
+    # Never replace it by chance level (50): that would fabricate a measurement
+    # and can silently alter model selection.  Callers must exclude non-finite
+    # AUC values from aggregation and inspect the warned subset.
     try:
-        auc = roc_auc_score(labels_np, output_for_auc) * 100.0
-    except ValueError:
-        auc = 50.0  # fallback for single-class predictions
+        # scikit-learn >=1.7 can return NaN with UndefinedMetricWarning instead
+        # of raising ValueError for a one-class subset.  Normalize both behaviors
+        # to one detailed warning that identifies the affected evaluation subset.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UndefinedMetricWarning)
+            auc = float(roc_auc_score(labels_np, output_for_auc) * 100.0)
+        if not np.isfinite(auc):
+            raise ValueError("roc_auc_score returned a non-finite value")
+    except ValueError as error:
+        auc = float("nan")
+        labels_values, labels_counts = np.unique(labels_np, return_counts=True)
+        warnings.warn(
+            "ROC AUC is undefined for this evaluation subset "
+            f"(size={labels_np.size}, labels={dict(zip(labels_values.tolist(), labels_counts.tolist()))}): "
+            f"{error}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     # F1 Score (macro: average across classes, penalizes majority-class-only predictions)
     f1 = f1_score(labels_np, preds_np, average='macro', zero_division=0) * 100.0

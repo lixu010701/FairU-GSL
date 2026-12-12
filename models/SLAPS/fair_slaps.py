@@ -145,6 +145,7 @@ class FairSLAPS(nn.Module):
             'fair_mode': conf.get('fair_mode', 'default'),
             'delta_eps_init': conf.get('delta_eps_init', 0.0),
             'threshold_scope': conf.get('threshold_scope', 'node'),
+            'sfs_scope': conf.get('sfs_scope', 'same'),
         }
         if use_sparse:
             self.fair_ungsl = FairSparseUnGSL(n_nodes, entropy, sensitive, fair_conf, device)

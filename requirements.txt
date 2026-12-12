@@ -1,5 +1,8 @@
 # Install a PyTorch build compatible with the local CUDA runtime first:
 # https://pytorch.org/get-started/locally/
+# SUBLIME sparse mode additionally requires DGL. Install the official DGL
+# wheel matching the chosen PyTorch/CUDA builds and record it separately; an
+# unverified cross-version DGL pin is intentionally not imposed here.
 numpy>=1.24,<3
 scipy>=1.10,<2
 pandas>=2.0,<3

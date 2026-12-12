@@ -59,7 +59,8 @@ TABLE5_VARIANT_IDS = {
     "w/o SFS": "ablation_wo_sfs",
     "w/o offset": "ablation_wo_offset",
     "w/o Lfair": "ablation_wo_lfair",
-    "Lfair only": "ablation_lfair_only",
+    "w/o Lstruct": "ablation_wo_lstruct",
+    "SFS (all)": "ablation_sfs_all",
     "per-group epsilon": "ablation_per_group_epsilon",
     "Full": "main",
 }
@@ -92,6 +93,7 @@ COMMON_DEFAULTS: dict[str, Any] = {
     "tau": 2.0,
     "delta_eps": 0.2,
     "use_sfs": True,
+    "sfs_scope": "same",
     "use_phi": True,
     "model_selection": "paper",
     "evaluate_test": True,
@@ -113,10 +115,13 @@ BACKBONE_DEFAULTS: dict[str, dict[str, Any]] = {
     # ``k`` and ``fusion_ratio`` are consumed by the GRCN learner.  Keeping
     # them here prevents a PROSE/IDGL/etc. schedule from advertising inactive
     # parser defaults as if they were scientific settings.
-    "GRCN": {"n_hidden": 64, "k": 20, "fusion_ratio": 0.5},
+    "GRCN": {
+        "n_hidden": 64, "k": 20, "fusion_ratio": 0.5,
+        "skip_graph_learning": False,
+    },
     "PROGNN": {"n_hidden": 64},
-    "PROSE": {"n_hidden": 64},
-    "IDGL": {"n_hidden": 64},
+    "PROSE": {"n_hidden": 64, "paper_square_max_nodes": 5000},
+    "IDGL": {"n_hidden": 64, "paper_square_max_nodes": 5000},
     "SLAPS": {"n_hidden": 64, "k": 20, "fusion_ratio": 0.5},
     # The checked-in paper schedule historically used k=20 for SUBLIME; it is
     # a backbone-local KNN setting, not a global FairU parameter.
@@ -227,6 +232,7 @@ def config_for_cell(manifest: dict[str, Any], cell: dict[str, Any]) -> tuple[dic
         config["beta"] = fixed.get("beta", 0.1)
         config["delta_eps"] = fixed.get("delta_eps", 0.2)
         config["use_sfs"] = bool(fixed.get("stochastic_floor_sampling", True))
+        config["sfs_scope"] = fixed.get("sfs_scope", "same")
         config["use_phi"] = bool(fixed.get("edge_local_phi", True))
         for key in ("fair_alpha_sp", "fair_alpha_eo", "fair_alpha_struct"):
             if key in fixed:
@@ -256,6 +262,7 @@ def config_for_cell(manifest: dict[str, Any], cell: dict[str, Any]) -> tuple[dic
             "beta": full.get("beta", 0.1),
             "delta_eps": full.get("delta_eps", 0.2),
             "use_sfs": bool(full.get("stochastic_floor_sampling", True)),
+            "sfs_scope": full.get("sfs_scope", "same"),
             "use_phi": bool(full.get("edge_local_phi", True)),
         })
         for key in ("fair_alpha_sp", "fair_alpha_eo", "fair_alpha_struct"):

@@ -715,43 +715,35 @@ def train_fair_grcn(conf, device='cuda:0'):
             ),
         }
 
-    # === optional legacy minority-label subsampling ===
-    # This intervention is not part of the manuscript protocol.  A strict
-    # result must therefore use the complete loader/fixed split; compatibility
-    # runs may opt in, but their modified split is recorded below.
+    # Section 6.10 reduces labels only in group h, where h is selected from the
+    # 100%-label reference entropy ensemble.  The actual intervention is applied
+    # after feature/graph normalization so the same reference ensemble can be
+    # computed or reused before the training mask changes.
     _min_ratio = conf.get('minority_label_ratio', 1.0)
     if isinstance(_min_ratio, bool) or not isinstance(_min_ratio, (int, float)) \
             or not np.isfinite(float(_min_ratio)) or not 0.0 < float(_min_ratio) <= 1.0:
         raise ValueError('minority_label_ratio must be a finite number in (0, 1]')
     _min_ratio = float(_min_ratio)
-    if strict_two_stage and _min_ratio < 0.9999:
-        raise ValueError(
-            'paper_strict=true does not permit minority_label_ratio; export and '
-            'hash the intended fixed split instead'
-        )
-    if split_file_value and _min_ratio < 0.9999:
-        raise ValueError(
-            'minority_label_ratio cannot be combined with a fixed split file; '
-            'export a split after applying the intended policy'
-        )
-    if _min_ratio < 0.9999:
-        from measure_utils import apply_minority_label_ratio
-        _seed_for_ratio = conf.get('_run_seed', conf.get('seed', 42))
-        idx_train, _ratio_info = apply_minority_label_ratio(idx_train, sensitive, labels, _min_ratio, _seed_for_ratio)
-        # The intervention changes the effective training mask.  Refresh the
-        # digest/counts so entropy caches and result provenance describe the
-        # arrays actually consumed by this run rather than the loader split.
-        split_provenance['index_digest'] = split_index_digest(
-            idx_train, idx_val, idx_test
-        )
-        split_provenance['counts'] = {
-            'train': int(len(idx_train)),
-            'validation': int(len(idx_val)),
-            'test': int(len(idx_test)),
-        }
-        split_provenance['modified_by_minority_label_ratio'] = _min_ratio
-        print(f"  [minority_label_ratio={_min_ratio}] train_g0={_ratio_info['n_train_g0']}, train_g1={_ratio_info['n_train_g1_kept']} (dropped {_ratio_info['n_train_g1_dropped']})")
-    # === end patch ===
+    _ratio_requested = _min_ratio < 1.0 - 1e-12
+    if strict_two_stage and _ratio_requested:
+        _ratio_dataset = dataset_name.lower().replace('-', '').replace('_', '')
+        if conf.get('backbone', 'GRCN').upper() != 'GRCN' \
+                or _ratio_dataset not in {'credita', 'syn2'}:
+            raise ValueError(
+                'paper Section 6.10 uses GRCN on CreditA and Syn-2 only'
+            )
+        if not any(abs(_min_ratio - value) <= 1e-12
+                   for value in (0.8, 0.6, 0.4, 0.2)):
+            raise ValueError(
+                'paper Section 6.10 label ratios are 0.8, 0.6, 0.4, and 0.2'
+            )
+    _pre_ratio_split_digest = split_provenance.get('index_digest')
+    _pre_ratio_split_counts = dict(split_provenance.get('counts', {}))
+    _label_ratio_record = {
+        'requested_ratio': _min_ratio,
+        'high_entropy_group_h': None,
+        'status': 'reference_100_percent' if not _ratio_requested else 'pending_reference_selection',
+    }
 
     n_feat = features.shape[1]
     n_class = labels.max().item() + 1
@@ -799,6 +791,135 @@ def train_fair_grcn(conf, device='cuda:0'):
     train_mask[idx_train] = True
     val_mask[idx_val] = True
     test_mask[idx_test] = True
+
+    # Shared cache identity.  The closure reads the current split digest: call
+    # it before reduction for the 100%-label reference and after reduction for
+    # the retrained ensemble.
+    def _entropy_cache_base():
+        return {
+            'dataset': dataset_name,
+            'backbone': conf.get('backbone', 'GRCN').upper(),
+            'entropy_runs': conf.get('entropy_runs', 3),
+            'entropy_epochs': conf.get('entropy_epochs', 200),
+            'entropy_lr': conf.get('entropy_lr', 0.01),
+            'entropy_seed': conf.get('entropy_seed', 42),
+            'hidden': conf.get('n_hidden', 64),
+            'dropout': conf.get('dropout', 0.5),
+            'debias_alpha': conf.get('debias_alpha', 0.0),
+            'class_weighting': 'none' if strict_two_stage else 'inverse_frequency',
+            'adjacency_boundary': (
+                'loop_free_observed_A_plus_identity_in_N'
+                if strict_two_stage else 'compatibility_A_with_explicit_self_loops'
+            ),
+            'normalization': 'paper_N' if strict_two_stage else 'legacy_normalize_adj',
+            'loader_split_seed': split_provenance.get('loader_split_seed'),
+            'dataset_files_sha256': (conf.get('_dataset_provenance', {}) or {}).get('sha256'),
+            'split_source': split_provenance.get('source'),
+            'split_file_sha256': split_provenance.get('sha256'),
+            'split_index_digest': split_provenance.get('index_digest'),
+        }
+
+    if _ratio_requested:
+        from measure_utils import apply_minority_label_ratio, select_high_entropy_group
+        # The reduced-label split is one fixed data intervention shared by all
+        # outer training seeds.  Using _run_seed here would change the split on
+        # every run, violate the fixed-split protocol, and trip the cross-run
+        # split-integrity check.  This separate seed is an explicit implementation
+        # assumption because the manuscript does not print a subsampling seed.
+        _seed_for_ratio = conf.get('minority_ratio_seed', 42)
+        if isinstance(_seed_for_ratio, bool) or not isinstance(_seed_for_ratio, int):
+            raise ValueError('minority_ratio_seed must be an integer')
+        if strict_two_stage:
+            # Compute the 100%-label reference before touching idx_train.  Its
+            # cache is exactly the normal ratio=1 cache, so subsequent ratio
+            # runs and the baseline share one definition of h.
+            _reference_inputs = _entropy_cache_base()
+            _reference_inputs.update({
+                'minority_label_ratio': 1.0,
+                'minority_ratio_seed': None,
+                'label_ratio_target_group': None,
+                'label_ratio_reference_entropy_sha256': None,
+            })
+            _reference_fingerprint = stable_config_hash(_reference_inputs)
+            _reference_dir = conf.get('entropy_dir', 'entropy/')
+            os.makedirs(_reference_dir, exist_ok=True)
+            _reference_path = Path(_reference_dir) / (
+                f'{dataset_name}_{_reference_fingerprint}_entropy.pt'
+            )
+            _reference_entropy = None
+            if _reference_path.is_file() and not conf.get('force_recompute_entropy', False):
+                _reference_entropy = torch.load(_reference_path, map_location=device, weights_only=True)
+                if _reference_entropy.numel() != n_nodes \
+                        or not bool(torch.isfinite(_reference_entropy).all()):
+                    _reference_entropy = None
+            if _reference_entropy is None:
+                print('\n[2/5] Computing 100%-label reference entropy to select group h...')
+                _reference_entropy = compute_entropy_standalone(
+                    features, adj, labels, train_mask, val_mask,
+                    n_feat, n_class, device,
+                    n_runs=conf.get('entropy_runs', 3),
+                    n_epochs=conf.get('entropy_epochs', 200),
+                    lr=conf.get('entropy_lr', 0.01),
+                    hidden=conf.get('n_hidden', 64),
+                    dropout=conf.get('dropout', 0.5),
+                    class_weights=None,
+                    base_seed=conf.get('entropy_seed', 42),
+                    paper_strict=True,
+                )
+                torch.save(_reference_entropy, _reference_path)
+            _high_group, _reference_means = select_high_entropy_group(
+                _reference_entropy, sensitive
+            )
+            _reference_sha256 = tensor_sha256(_reference_entropy)
+            _label_ratio_record.update({
+                'high_entropy_group_h': _high_group,
+                'other_group_ell': 1 - _high_group,
+                'group_definition': 'higher mean expected entropy in the 100%-label K=3 reference ensemble',
+                'reference_group_mean_entropy': {
+                    str(group): float(value)
+                    for group, value in _reference_means.items()
+                },
+                'reference_entropy_sha256': _reference_sha256,
+                'reference_entropy_cache_file': _reference_path.name,
+                'reference_entropy_cache_sha256': file_sha256(_reference_path),
+                'reference_split_index_digest': _pre_ratio_split_digest,
+                'reference_split_counts': _pre_ratio_split_counts,
+            })
+            del _reference_entropy
+        else:
+            # Compatibility-only legacy behavior; strict Section 6.10 never
+            # takes this fixed-group shortcut.
+            _high_group = 1
+            _label_ratio_record.update({
+                'high_entropy_group_h': 1,
+                'other_group_ell': 0,
+                'group_definition': 'legacy fixed g=1; not a strict paper measurement',
+            })
+
+        idx_train, _ratio_info = apply_minority_label_ratio(
+            idx_train, sensitive, labels, _min_ratio, _seed_for_ratio,
+            target_group=_high_group,
+        )
+        train_mask.zero_()
+        train_mask[idx_train] = True
+        split_provenance['index_digest'] = split_index_digest(
+            idx_train, idx_val, idx_test
+        )
+        split_provenance['counts'] = {
+            'train': int(len(idx_train)),
+            'validation': int(len(idx_val)),
+            'test': int(len(idx_test)),
+        }
+        split_provenance['pre_label_ratio_index_digest'] = _pre_ratio_split_digest
+        split_provenance['modified_by_minority_label_ratio'] = _min_ratio
+        _label_ratio_record.update(_ratio_info)
+        _label_ratio_record['status'] = 'reduced_labels_applied'
+        _label_ratio_record['modified_split_index_digest'] = split_provenance['index_digest']
+        print(
+            f"  [label_ratio={_min_ratio:g}] h=g{_high_group}, "
+            f"kept={_ratio_info['n_train_h_kept']}/{_ratio_info['n_train_h_available']}, "
+            f"ell=g{1 - _high_group} unchanged={_ratio_info['n_train_ell_unchanged']}"
+        )
 
     # Input feature debiasing (v5: remove sensitive direction from features)
     debias_alpha = conf.get('debias_alpha', 0.0)  # 0 = disabled
@@ -855,32 +976,15 @@ def train_fair_grcn(conf, device='cuda:0'):
     # --- Compute or load entropy ---
     entropy_dir = conf.get('entropy_dir', 'entropy/')
     entropy_seed = conf.get('entropy_seed', 42)
-    entropy_cache_inputs = {
-        'dataset': dataset_name,
-        'backbone': conf.get('backbone', 'GRCN').upper(),
+    entropy_cache_inputs = _entropy_cache_base()
+    entropy_cache_inputs.update({
         'minority_label_ratio': _min_ratio,
-        'minority_ratio_seed': conf.get('_run_seed') if _min_ratio < 0.9999 else None,
-        'entropy_runs': conf.get('entropy_runs', 3),
-        'entropy_epochs': conf.get('entropy_epochs', 200),
-        'entropy_lr': conf.get('entropy_lr', 0.01),
-        'entropy_seed': entropy_seed,
-        'hidden': conf.get('n_hidden', 64),
-        'dropout': conf.get('dropout', 0.5),
-        'debias_alpha': debias_alpha,
-        'class_weighting': 'none' if strict_two_stage else 'inverse_frequency',
-        'adjacency_boundary': (
-            'loop_free_observed_A_plus_identity_in_N'
-            if strict_two_stage else 'compatibility_A_with_explicit_self_loops'
+        'minority_ratio_seed': _seed_for_ratio if _ratio_requested else None,
+        'label_ratio_target_group': _label_ratio_record.get('high_entropy_group_h'),
+        'label_ratio_reference_entropy_sha256': _label_ratio_record.get(
+            'reference_entropy_sha256'
         ),
-        'normalization': 'paper_N' if strict_two_stage else 'legacy_normalize_adj',
-        'loader_split_seed': 20,
-        'dataset_files_sha256': (conf.get('_dataset_provenance', {}) or {}).get('sha256'),
-        # Entropy is trained on idx_train/idx_val, so a fixed split is part of
-        # its cache identity even when the dataset bytes are unchanged.
-        'split_source': split_provenance.get('source'),
-        'split_file_sha256': split_provenance.get('sha256'),
-        'split_index_digest': split_provenance.get('index_digest'),
-    }
+    })
     entropy_fingerprint = stable_config_hash(entropy_cache_inputs)
     entropy_path = os.path.join(
         entropy_dir,
@@ -891,9 +995,9 @@ def train_fair_grcn(conf, device='cuda:0'):
     entropy = None
     if os.path.exists(entropy_path) and not conf.get('force_recompute_entropy', False):
         print(f"\n[2/5] Loading pre-computed entropy from {entropy_path}")
-        entropy = torch.load(entropy_path, map_location=device)
-        if entropy.numel() != n_nodes:
-            print("  Cached entropy has the wrong node count; recomputing it.")
+        entropy = torch.load(entropy_path, map_location=device, weights_only=True)
+        if entropy.numel() != n_nodes or not bool(torch.isfinite(entropy).all()):
+            print("  Cached entropy has the wrong node count or non-finite values; recomputing it.")
             entropy = None
 
     if entropy is None:
@@ -922,6 +1026,27 @@ def train_fair_grcn(conf, device='cuda:0'):
         torch.save(entropy, entropy_path)
         print(f"  Entropy saved to {entropy_path}")
 
+    if strict_two_stage and not _ratio_requested \
+            and conf.get('backbone', 'GRCN').upper() == 'GRCN' \
+            and dataset_name.lower().replace('-', '').replace('_', '') in {'credita', 'syn2'}:
+        from measure_utils import select_high_entropy_group
+        _high_group, _reference_means = select_high_entropy_group(entropy, sensitive)
+        _label_ratio_record.update({
+            'high_entropy_group_h': _high_group,
+            'other_group_ell': 1 - _high_group,
+            'group_definition': 'higher mean expected entropy in this 100%-label K=3 ensemble',
+            'reference_group_mean_entropy': {
+                str(group): float(value) for group, value in _reference_means.items()
+            },
+            'reference_entropy_sha256': tensor_sha256(entropy),
+            'reference_entropy_cache_file': Path(entropy_path).name,
+            'reference_entropy_cache_sha256': file_sha256(Path(entropy_path)),
+            'reference_split_index_digest': _pre_ratio_split_digest,
+            'reference_split_counts': _pre_ratio_split_counts,
+            'actual_ratio': 1.0,
+            'modified_split_index_digest': split_provenance.get('index_digest'),
+        })
+
     # Free GPU memory before model creation
     torch.cuda.empty_cache()
     print(f"  Entropy: mean={entropy.mean():.4f}, std={entropy.std():.4f}")
@@ -936,6 +1061,7 @@ def train_fair_grcn(conf, device='cuda:0'):
         ],
         'split_index_digest': split_provenance.get('index_digest'),
         'split_file_sha256': split_provenance.get('sha256'),
+        'label_ratio': _label_ratio_record,
     }
     expected_entropy_sha256 = conf.get('tuning_provenance', {}).get(
         'selected_entropy_sha256'
@@ -1029,10 +1155,19 @@ def train_fair_grcn(conf, device='cuda:0'):
             and hasattr(model, 'unfreeze_backbone'):
         model.unfreeze_backbone()
         _set_model_stage(model, 'backbone' if strict_two_stage else 'fairu')
-    # Efficiency recording for the paper's Table 6 protocol: per-epoch wall
-    # time for both stages and peak CUDA memory of the whole run.  CPU-only
-    # runs record time only and report peak_gpu_memory_mib as None.
-    _efficiency = {'stage1_epoch_seconds': [], 'stage2_epoch_seconds': []}
+    # Efficiency recording for Section 6.12: synchronized per-epoch wall time
+    # and peak CUDA memory.  Stage 1 includes its backbone objective, optimizer
+    # step and SUBLIME bootstrap.  Stage 2 includes training, validation and a
+    # selected-state CPU copy, but excludes final test and checkpoint file I/O.
+    _efficiency = {
+        'stage1_epoch_seconds': [],
+        'stage2_epoch_seconds': [],
+        'timing_scope': {
+            'stage1': 'forward+backbone objective+backward+optimizer+bootstrap; CUDA synchronized',
+            'stage2': 'training+validation+selected-state CPU copy; CUDA synchronized',
+            'excluded': 'final test, checkpoint serialization and experiment-level setup',
+        },
+    }
     _cuda_device = torch.device(device) if 'cuda' in str(device) else None
     if _cuda_device is not None and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(_cuda_device)
@@ -1040,10 +1175,19 @@ def train_fair_grcn(conf, device='cuda:0'):
         _pretrain_extra = []
         if hasattr(model, 'contrastive_parameters'):
             _pretrain_extra.extend(model.contrastive_parameters())
-        _pretrain_params = _trainable_parameters(
-            list(model.base_parameters()) + list(model.graph_parameters())
-            + _pretrain_extra
-        )
+        if backbone == 'SUBLIME':
+            # SUBLIME's structure learner is label-free; its classifier is not
+            # part of the contrastive stage-one objective.
+            _pretrain_params = _trainable_parameters(
+                list(model.graph_parameters()) + _pretrain_extra
+            )
+            if not _pretrain_extra:
+                raise RuntimeError('SUBLIME GCL parameters are missing')
+        else:
+            _pretrain_params = _trainable_parameters(
+                list(model.base_parameters()) + list(model.graph_parameters())
+                + _pretrain_extra
+            )
         if _pretrain_params:
             _pretrain_opt = torch.optim.Adam(
                 _pretrain_params,
@@ -1052,28 +1196,43 @@ def train_fair_grcn(conf, device='cuda:0'):
             )
             model.train()
             for _pt_epoch in range(_pretrain_epochs):
-                _pt_t0 = time.time()
+                if _cuda_device is not None and torch.cuda.is_available():
+                    torch.cuda.synchronize(_cuda_device)
+                _pt_t0 = time.perf_counter()
                 _pretrain_opt.zero_grad()
-                _pt_output, _, _ = model(features, adj)
-                _pt_loss = F.cross_entropy(
-                    _pt_output[train_mask], labels[train_mask])
-                # Keep each backbone's own structural pretraining objective in
-                # stage one.  These terms are deliberately absent from the
-                # strict FairU stage, whose objective is Eq. (12).
-                if backbone == 'PROGNN' and hasattr(model, 'compute_graph_reg_loss'):
-                    _pt_loss = _pt_loss + model.compute_graph_reg_loss()
-                if backbone == 'PROSE':
-                    _pt_loss = _pt_loss + model.compute_contrastive_loss(features)
-                    _pt_loss = _pt_loss + model.get_degree_loss()
-                if backbone == 'IDGL' and hasattr(model, 'get_iter_loss'):
-                    _pt_loss = _pt_loss + model.get_iter_loss()
-                # SLAPS' denoising head is part of its backbone pretraining;
-                # retain it only in stage one and never in strict FairU stage.
-                if hasattr(model, 'get_dae_loss'):
-                    _pt_loss = _pt_loss + float(conf.get('dae_weight', 0.01)) * model.get_dae_loss(features)
+                if backbone == 'SUBLIME':
+                    # The paper describes SUBLIME as label-free structure
+                    # learning.  Do not replace its GCL objective with CE.
+                    _pt_loss = model.compute_contrastive_loss(features, adj)
+                else:
+                    _pt_output, _, _ = model(features, adj)
+                    _pt_loss = F.cross_entropy(
+                        _pt_output[train_mask], labels[train_mask])
+                    # Keep each backbone's own structural pretraining objective
+                    # in stage one.  These terms are absent from strict FairU.
+                    if backbone == 'PROGNN' and hasattr(model, 'compute_graph_reg_loss'):
+                        _pt_loss = _pt_loss + model.compute_graph_reg_loss()
+                    if backbone == 'PROSE':
+                        _pt_loss = _pt_loss + model.compute_contrastive_loss(features)
+                        _pt_loss = _pt_loss + model.get_degree_loss()
+                    if backbone == 'IDGL' and hasattr(model, 'get_iter_loss'):
+                        _pt_loss = _pt_loss + model.get_iter_loss()
+                    # SLAPS' denoising head belongs only to backbone pretraining.
+                    if hasattr(model, 'get_dae_loss'):
+                        _pt_loss = _pt_loss + float(conf.get('dae_weight', 0.01)) * model.get_dae_loss(features)
+                if not torch.isfinite(_pt_loss.detach()):
+                    raise RuntimeError(
+                        f'{backbone} stage-1 loss became non-finite at epoch {_pt_epoch + 1}'
+                    )
                 _pt_loss.backward()
                 _pretrain_opt.step()
-                _efficiency['stage1_epoch_seconds'].append(time.time() - _pt_t0)
+                if backbone == 'SUBLIME':
+                    model.maybe_bootstrap(_pt_epoch)
+                if _cuda_device is not None and torch.cuda.is_available():
+                    torch.cuda.synchronize(_cuda_device)
+                _efficiency['stage1_epoch_seconds'].append(
+                    time.perf_counter() - _pt_t0
+                )
             print(f"  Backbone pretraining completed: {_pretrain_epochs} epochs")
         else:
             print("  Backbone pretraining skipped: no trainable parameters")
@@ -1129,6 +1288,7 @@ def train_fair_grcn(conf, device='cuda:0'):
         'delta_eps': float(conf.get('delta_eps', 0.2)),
         'threshold_scope': conf.get('threshold_scope', 'node'),
         'sfs_enabled': bool(_sfs_enabled),
+        'sfs_scope': conf.get('sfs_scope', 'same'),
         'phi_enabled': bool(conf.get('use_phi', True)),
         'backbone_structure_frozen': bool(conf.get('freeze_backbone', False)),
         'split_source': split_provenance.get('source'),
@@ -1144,38 +1304,49 @@ def train_fair_grcn(conf, device='cuda:0'):
             getattr(_frozen, 'requires_grad', False)
         )
     if backbone == 'GRCN':
-        execution_branch['structure_path'] = (
-            'observed_graph_fallback'
-            if model.skip_graph_learning
-            else 'dense_knn_graph_learning'
-        )
+        execution_branch.update(getattr(model, 'execution_branch', {
+            'structure_path': (
+                'observed_graph_fallback_non_strict'
+                if model.skip_graph_learning else 'dense_knn_graph_learning'
+            ),
+            'skip_graph_learning': bool(model.skip_graph_learning),
+        }))
     elif backbone == 'PROGNN':
         execution_branch['structure_path'] = 'dense_free_adjacency'
     elif backbone == 'PROSE':
         execution_branch.update({
-            'structure_path': 'node_anchor',
-            'anchor_count': int(model.anchor_num),
-            'normalization_contract': (
-                'native_two_sided_anchor_normalization; square expansion is approximate'
-                if strict_two_stage else execution_branch['normalization_contract']
+            'structure_path': (
+                'induced_square_before_fairu' if strict_two_stage
+                else 'node_anchor_non_strict'
             ),
+            'anchor_count': int(model.anchor_num),
             'anchor_square_expansion': (
-                'row_normalized(R) @ column_normalized(R).T; approximation only'
+                'exact_native_message_passing_induction: '
+                'row_normalized(R) @ column_normalized(R).T before FairU'
                 if strict_two_stage else None
+            ),
+            'paper_square_max_nodes': (
+                int(model.paper_square_max_nodes) if strict_two_stage else None
             ),
         })
     elif backbone == 'IDGL':
         execution_branch.update({
-            'structure_path': 'node_anchor' if model.scalable_run else 'dense',
+            'structure_path': (
+                'induced_square_before_fairu'
+                if strict_two_stage and model.scalable_run
+                else 'node_anchor_non_strict' if model.scalable_run else 'dense'
+            ),
             'anchor_count': int(model.num_anchors) if model.scalable_run else None,
+            'anchor_square_expansion': (
+                'exact_native_message_passing_induction: '
+                'row_normalized(R) @ column_normalized(R).T before FairU'
+                if strict_two_stage and model.scalable_run else None
+            ),
+            'paper_square_max_nodes': (
+                int(model.paper_square_max_nodes)
+                if strict_two_stage and model.scalable_run else None
+            ),
         })
-        if strict_two_stage and model.scalable_run:
-            execution_branch['normalization_contract'] = (
-                'native_two_sided_anchor_normalization; square expansion is approximate'
-            )
-            execution_branch['anchor_square_expansion'] = (
-                'row_normalized(R) @ column_normalized(R).T; approximation only'
-            )
     elif backbone == 'SLAPS':
         execution_branch['structure_path'] = 'dense_mlp_knn'
     elif backbone == 'SUBLIME':
@@ -1326,7 +1497,9 @@ def train_fair_grcn(conf, device='cuda:0'):
     epoch_history = []
 
     for epoch in range(n_epochs):
-        t0 = time.time()
+        if _cuda_device is not None and torch.cuda.is_available():
+            torch.cuda.synchronize(_cuda_device)
+        t0 = time.perf_counter()
         model.train()
         # ``Module.train()`` recursively toggles child modules.  Re-assert the
         # protocol stage so a frozen graph learner cannot silently return to
@@ -1563,7 +1736,14 @@ def train_fair_grcn(conf, device='cuda:0'):
             selection_improved = (
                 selected is None or
                 paper_score < selected['paper_score'] - 1e-12 or
-                (score_tied and val_metrics['auc'] > selected['auc'] + 1e-12)
+                (
+                    score_tied
+                    and np.isfinite(val_metrics['auc'])
+                    and (
+                        not np.isfinite(selected['auc'])
+                        or val_metrics['auc'] > selected['auc'] + 1e-12
+                    )
+                )
             )
         else:
             selection_improved = current_selection_score > best_selection_score
@@ -1610,7 +1790,9 @@ def train_fair_grcn(conf, device='cuda:0'):
                 f"lambda={lambda_mean:.3f} {improve}"
             )
 
-        _efficiency['stage2_epoch_seconds'].append(time.time() - t0)
+        if _cuda_device is not None and torch.cuda.is_available():
+            torch.cuda.synchronize(_cuda_device)
+        _efficiency['stage2_epoch_seconds'].append(time.perf_counter() - t0)
 
         # Patience-based stopping only in tradeoff mode
         if model_selection == 'tradeoff' and patience_counter >= patience:
@@ -1682,7 +1864,7 @@ def train_fair_grcn(conf, device='cuda:0'):
             selected.get('algorithm1_fallback', False)
         )
 
-    # Efficiency record (Table 6 protocol).  Stage-1 is the backbone
+    # Efficiency record (Section 6.12).  Stage-1 is the backbone
     # pretraining loop; stage-2 is the FairU/main training loop.  Peak memory
     # covers both stages on the selected CUDA device.
     _s1 = _efficiency['stage1_epoch_seconds']
@@ -1725,6 +1907,7 @@ def train_fair_grcn(conf, device='cuda:0'):
         validation_result['selected_epoch'] = selected['epoch'] + 1
         validation_result['selection'] = selection_record
         validation_result['entropy'] = entropy_record
+        validation_result['label_ratio'] = _label_ratio_record
         validation_result['execution_branch'] = execution_branch
         validation_result['split_provenance'] = split_provenance
         validation_result['checkpoint'] = checkpoint_info
@@ -1771,6 +1954,7 @@ def train_fair_grcn(conf, device='cuda:0'):
     test_metrics['selected_epoch'] = selected['epoch'] + 1
     test_metrics['selection'] = selection_record
     test_metrics['entropy'] = entropy_record
+    test_metrics['label_ratio'] = _label_ratio_record
     test_metrics['execution_branch'] = execution_branch
     test_metrics['split_provenance'] = split_provenance
     test_metrics['checkpoint'] = checkpoint_info
@@ -1781,11 +1965,18 @@ def train_fair_grcn(conf, device='cuda:0'):
     if _dump_path:
         try:
             from measure_utils import dump_extra_metrics
-            _extra = dump_extra_metrics(model, features, adj, entropy, sensitive, _dump_path, conf=conf)
+            _extra = dump_extra_metrics(
+                model, features, adj, entropy, sensitive, _dump_path, conf=conf,
+                high_entropy_group=_label_ratio_record.get('high_entropy_group_h'),
+            )
             if _extra:
                 test_metrics.update(_extra)
         except Exception as _e:
-            print(f"  [dump_extra_metrics] skipped: {_e}")
+            if strict_two_stage:
+                raise RuntimeError(
+                    f'strict message-flow diagnostics failed: {_e}'
+                ) from _e
+            print(f"  [dump_extra_metrics] skipped for legacy run: {_e}")
     # === end patch ===
 
     return test_metrics
@@ -1928,6 +2119,20 @@ def main():
     parser.add_argument('--entropy_seed', type=int, default=42)
     parser.add_argument('--force_recompute_entropy',
                         action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument(
+        '--minority_label_ratio', type=float, default=1.0,
+        help=(
+            'Section 6.10 group-h label-retention ratio; strict runs allow '
+            '0.8/0.6/0.4/0.2 on GRCN CreditA or Syn-2'
+        ),
+    )
+    parser.add_argument(
+        '--minority_ratio_seed', type=int, default=42,
+        help=(
+            'fixed subsampling seed shared by all outer runs of one label-ratio '
+            'intervention; independent of the five training seeds'
+        ),
+    )
     parser.add_argument('--patience', type=int, default=100)
     parser.add_argument('--results_dir', type=str, default='results/')
     parser.add_argument('--run_name', type=str, default=None,

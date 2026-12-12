@@ -31,7 +31,7 @@ from FairUnGSLmodule import FairUnGSL, FairSparseUnGSL
 _PROSE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'PROSE'))
 if _PROSE_DIR not in sys.path:
     sys.path.insert(0, _PROSE_DIR)
-from fair_prose import FairAnchorUnGSL
+from fair_prose import FairAnchorUnGSL, compute_anchor_adj
 
 from idgl_utils import (IDGLGraphLearner, compute_graph_regularization,
                         diff, sample_anchors)
@@ -77,15 +77,17 @@ class ScalableGCN(nn.Module):
         self.dropout = dropout
 
     def forward(self, x, init_adj, cur_anchor_adj, graph_skip_conn,
-                first=True, first_agg=None, update_ratio=None, first_anchor_adj=None):
-        """Forward with anchor MP + skip connection.
+                first=True, first_agg=None, update_ratio=None, first_anchor_adj=None,
+                paper_square=False):
+        """Forward with anchor MP or an explicitly normalized square operator.
 
         Returns: (first_agg, node_vec, output)
         """
+        anchor_mp = not paper_square
         # Layer 1
-        anchor_out = self.layer1(x, cur_anchor_adj, anchor_mp=True)
+        anchor_out = self.layer1(x, cur_anchor_adj, anchor_mp=anchor_mp)
         if not first and update_ratio is not None and first_anchor_adj is not None:
-            first_anchor_out = self.layer1(x, first_anchor_adj, anchor_mp=True)
+            first_anchor_out = self.layer1(x, first_anchor_adj, anchor_mp=anchor_mp)
             anchor_out = update_ratio * anchor_out + (1 - update_ratio) * first_anchor_out
 
         if first:
@@ -103,9 +105,9 @@ class ScalableGCN(nn.Module):
         node_vec = h
 
         # Layer 2
-        anchor_out2 = self.layer2(h, cur_anchor_adj, anchor_mp=True)
+        anchor_out2 = self.layer2(h, cur_anchor_adj, anchor_mp=anchor_mp)
         if not first and update_ratio is not None and first_anchor_adj is not None:
-            first_anchor_out2 = self.layer2(h, first_anchor_adj, anchor_mp=True)
+            first_anchor_out2 = self.layer2(h, first_anchor_adj, anchor_mp=anchor_mp)
             anchor_out2 = update_ratio * anchor_out2 + (1 - update_ratio) * first_anchor_out2
 
         if graph_skip_conn == 0:
@@ -130,6 +132,8 @@ class FairIDGL(nn.Module):
         self.n_nodes = n_nodes
         self.n_class = n_class
         self.device = device
+        self.paper_strict = bool(conf.get('paper_strict', False))
+        self.paper_square_max_nodes = int(conf.get('paper_square_max_nodes', 5000))
 
         n_hidden = conf.get('n_hidden', 64)
         dropout = conf.get('dropout', 0.5)
@@ -161,6 +165,16 @@ class FairIDGL(nn.Module):
         # Scalable mode
         self.scalable_run = conf.get('scalable_run', n_nodes > 3000)
         self.num_anchors = conf.get('num_anchors', min(700, n_nodes // 2))
+        if self.paper_strict and self.scalable_run \
+                and self.n_nodes > self.paper_square_max_nodes:
+            raise ValueError(
+                f"IDGL paper_strict scalable mode requires the exact square S "
+                f"induced by its anchor operator; n_nodes={self.n_nodes} exceeds "
+                f"paper_square_max_nodes={self.paper_square_max_nodes}. The "
+                f"rectangular FairU shortcut is not the paper operator. Provide "
+                f"enough memory and raise the limit deliberately, or use a "
+                f"clearly labelled non-strict anchor approximation."
+            )
 
         # Graph Learners
         num_pers = conf.get('graph_learn_num_pers', 4)
@@ -193,11 +207,14 @@ class FairIDGL(nn.Module):
             'fair_mode': self.fair_mode,
             'delta_eps_init': conf.get('delta_eps_init', 0.0),
             'threshold_scope': conf.get('threshold_scope', 'node'),
+            'sfs_scope': conf.get('sfs_scope', 'same'),
         }
 
-        if self.scalable_run:
+        if self.scalable_run and not self.paper_strict:
             self.fair_ungsl = FairAnchorUnGSL(n_nodes, entropy, sensitive, fair_conf, device)
         else:
+            # Strict scalable IDGL expands its native anchor operator to the
+            # exact induced N x N S before applying the paper's square FairU.
             self.fair_ungsl = FairUnGSL(n_nodes, entropy, sensitive, fair_conf, device)
 
         self._adj_norm_cache = None
@@ -220,7 +237,6 @@ class FairIDGL(nn.Module):
         # The manuscript's predictor is f_theta(X, N(B)) with no observed-graph
         # fusion after FairU.  Keep the historical IDGL skip path available for
         # legacy runs, but make the paper contract explicit and testable.
-        self.paper_strict = bool(conf.get('paper_strict', False))
         self._unfrozen_max_iter = self.max_iter
         self._stage = 'fairu'
         self._fairu_enabled = True
@@ -333,9 +349,10 @@ class FairIDGL(nn.Module):
 
     def forward(self, x, adj):
         if self.scalable_run:
+            if self.paper_strict:
+                return self._scalable_paper_square_forward(x, adj)
             return self._scalable_forward(x, adj)
-        else:
-            return self._normal_forward(x, adj)
+        return self._normal_forward(x, adj)
 
     def _normal_forward(self, x, adj):
         """Full [N, N] mode for small graphs.
@@ -447,8 +464,118 @@ class FairIDGL(nn.Module):
 
         return output, last_adj, last_adj
 
+    def _scalable_paper_square_forward(self, x, adj):
+        """Exact square FairU path for IDGL's native anchor-induced operator.
+
+        IDGL anchor message passing uses
+        ``row_normalize(R) @ column_normalize(R).T @ (XW)``.  That induced
+        square matrix is the backbone S in the paper.  It must be materialized
+        before FairU; applying FairU to R and then multiplying is not equivalent.
+        """
+        self._structure_reference = adj
+
+        def classify(structure):
+            normalized = self._paper_normalize(structure)
+            _, node_vec, output = self.classifier(
+                x, None, normalized, 0.0, first=True, paper_square=True
+            )
+            return node_vec, output
+
+        if self._freeze_structure and getattr(
+                self, '_frozen_structure_cache', None) is not None:
+            raw_square = self._frozen_structure_cache
+            self._last_backbone_structure = raw_square
+            refined = (
+                self.fair_ungsl(raw_square)
+                if self._fairu_enabled else raw_square
+            )
+            _, output = classify(refined)
+            return output, refined, refined
+
+        if self._freeze_structure:
+            self.graph_learner.eval()
+            self.graph_learner2.eval()
+        x_drop = x if self._freeze_structure else F.dropout(
+            x, self.feat_adj_dropout, training=self.training
+        )
+
+        # Anchor columns parameterize IDGL's learner; they are not the columns
+        # of the FairU matrix.  Keep their global IDs fixed exactly as in the
+        # native scalable implementation.
+        if self._fixed_anchor_idx is None:
+            state_ids = self._fixed_anchor_idx_state.to(x_drop.device)
+            if (
+                state_ids.numel() == self.num_anchors
+                and bool((state_ids >= 0).all())
+                and bool((state_ids < x_drop.size(0)).all())
+                and torch.unique(state_ids).numel() == state_ids.numel()
+            ):
+                self._fixed_anchor_idx = state_ids.clone()
+            else:
+                _, self._fixed_anchor_idx = sample_anchors(
+                    x_drop, self.num_anchors
+                )
+                self._fixed_anchor_idx_state.copy_(
+                    self._fixed_anchor_idx.detach()
+                )
+        anchor_idx = self._fixed_anchor_idx
+        anchor_feats = x_drop[anchor_idx]
+
+        first_r = torch.clamp(
+            self.graph_learner(x_drop, anchor=anchor_feats), min=0
+        )
+        first_square = compute_anchor_adj(first_r)
+        last_square = first_square
+        node_vec, output = classify(first_square)
+        pre_square = first_square
+        n_iters = 1
+        # Preserve IDGL's native graph objective in stage one.  The strict
+        # representation is the induced square S, so its regularizers are
+        # evaluated on that same matrix before any FairU refinement.
+        iter_loss = compute_graph_regularization(
+            first_square, x, self.smoothness_ratio,
+            self.degree_ratio, self.sparsity_ratio,
+        )
+
+        for _ in range(self.max_iter - 1):
+            node_vec_input = node_vec.detach()
+            anchor_vec = node_vec_input[anchor_idx]
+            new_r = torch.clamp(
+                self.graph_learner2(node_vec_input, anchor=anchor_vec), min=0
+            )
+            new_square = compute_anchor_adj(new_r)
+            blended = (
+                self.update_adj_ratio * new_square
+                + (1.0 - self.update_adj_ratio) * first_square
+            )
+            node_vec, output = classify(blended)
+            last_square = blended
+            n_iters += 1
+            iter_loss = iter_loss + compute_graph_regularization(
+                new_square, x, self.smoothness_ratio,
+                self.degree_ratio, self.sparsity_ratio,
+            )
+            if not self.training or diff(
+                    new_square, pre_square, first_square) < self.eps_adj:
+                break
+            pre_square = new_square
+
+        self._iter_loss_cache = iter_loss / n_iters
+        self._graph_fair_loss_cache = torch.tensor(0.0, device=x.device)
+        self._last_backbone_structure = last_square
+        if self._freeze_structure:
+            self._frozen_structure_cache = last_square.detach()
+
+        refined = (
+            self.fair_ungsl(last_square)
+            if self._fairu_enabled else last_square
+        )
+        if self._fairu_enabled:
+            _, output = classify(refined)
+        return output, refined, refined
+
     def _scalable_forward(self, x, adj):
-        """Anchor-based [N, S] mode for large graphs.
+        """Non-strict anchor-based [N, S] compatibility path.
 
         fair_mode == "D": apply psi per iteration and phi once to the final graph.
         fair_mode == "F": run psi-only iterations, then detach and apply psi and

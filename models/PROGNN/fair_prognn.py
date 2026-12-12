@@ -5,9 +5,10 @@ Pro-GNN learns a clean adjacency matrix via a free-parameter [N,N] matrix
 with Frobenius (graph fidelity), L1 (sparsity), nuclear norm (low-rank),
 and feature smoothness regularization.
 
-This implementation uses differentiable approximations of L1 and nuclear
-norm so that Pro-GNN fits into FairU-GSL's single-backward 4-optimizer
-training framework, avoiding Pro-GNN's original alternating PGD scheme.
+The L1 and nuclear terms are evaluated by differentiable PyTorch operators so
+that Pro-GNN fits into FairU-GSL's shared training loop.  This is an
+implementation of the stated graph objective, not a claim to reproduce the
+original solver's alternating optimization schedule.
 """
 
 import sys
@@ -54,13 +55,14 @@ def smoothness_loss(x, adj):
 
     Encourages connected nodes to have similar features.
     """
-    n = x.shape[0]
     adj_sym = symmetrize(adj)
     degree = adj_sym.sum(1)
     d_inv_sqrt = torch.where(degree > 0, degree.pow(-0.5), torch.zeros_like(degree))
-    norm_adj = d_inv_sqrt.unsqueeze(1) * adj_sym * d_inv_sqrt.unsqueeze(0)
-    L = torch.eye(n, device=x.device) - norm_adj
-    return torch.trace(x.t() @ L @ x)
+    # tr(X^T (I-N) X) = ||X||_F^2 - tr(Y^T A_sym Y), with
+    # Y=D^{-1/2}X.  This is algebraically identical to constructing L and
+    # norm_adj but avoids two additional dense [N,N] intermediates.
+    y = d_inv_sqrt.unsqueeze(1) * x
+    return x.square().sum() - (y * (adj_sym @ y)).sum()
 
 
 class FairPROGNN(nn.Module):
@@ -111,6 +113,7 @@ class FairPROGNN(nn.Module):
             'fair_mode': self.fair_mode,
             'delta_eps_init': conf.get('delta_eps_init', 0.0),
             'threshold_scope': conf.get('threshold_scope', 'node'),
+            'sfs_scope': conf.get('sfs_scope', 'same'),
         }
         # Auto-select sparse vs dense FairUnGSL based on graph size
         # For large graphs (>5000), dense FairUnGSL buffers ([N,N] * 3) would OOM
@@ -261,19 +264,25 @@ class FairPROGNN(nn.Module):
             loss_l1 = torch.norm(adj_est, p=1)
             loss = loss + self.reg_l1 * loss_l1
 
-        # Nuclear norm: low-rank (differentiable via svdvals)
-        # GPU SVD can fail to converge (produces NaN with only a warning, not exception)
+        # Nuclear norm: never silently delete a requested backbone term.  An
+        # SVD failure is a failed run that must be diagnosed, not a new model.
         if self.reg_nuclear > 0:
             try:
                 svdvals = torch.linalg.svdvals(adj_est)
-                if not torch.isnan(svdvals).any():
-                    loss_nuclear = svdvals.sum()
-                    loss = loss + self.reg_nuclear * loss_nuclear
-            except RuntimeError:
-                pass
+            except RuntimeError as error:
+                raise RuntimeError(
+                    "PROGNN nuclear-norm SVD failed; the nuclear term was not "
+                    "omitted. Retry with a supported numerical backend or a "
+                    "declared configuration change."
+                ) from error
+            if not torch.isfinite(svdvals).all():
+                raise RuntimeError(
+                    "PROGNN nuclear-norm SVD returned non-finite singular values; "
+                    "refusing to skip the requested regularizer"
+                )
+            loss = loss + self.reg_nuclear * svdvals.sum()
 
-        # Skip feature smoothness on large graphs because it builds [N, N] intermediates.
-        if self.reg_smooth > 0 and self._features_cache is not None and self.n_nodes <= 5000:
+        if self.reg_smooth > 0 and self._features_cache is not None:
             loss_smooth = smoothness_loss(self._features_cache, adj_est)
             loss = loss + self.reg_smooth * loss_smooth
 

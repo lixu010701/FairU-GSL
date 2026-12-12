@@ -49,6 +49,13 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def error_detail(error: Exception) -> str:
+    """Return a useful diagnostic without embedding a local file path."""
+    if isinstance(error, OSError):
+        return f"{type(error).__name__}: {error.strerror or 'file operation failed'}"
+    return f"{type(error).__name__}: {error}"
+
+
 def scan_files(root: Path) -> tuple[list[Path], list[dict[str, Any]]]:
     files: list[Path] = []
     findings: list[dict[str, Any]] = []
@@ -97,11 +104,15 @@ def scan_text(root: Path, files: list[Path], findings: list[dict[str, Any]]) -> 
     for path in files:
         if path.suffix.lower() not in text_suffixes:
             continue
+        relative = path.relative_to(root).as_posix()
         try:
             content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError) as error:
+            findings.append({
+                "severity": "error", "kind": "unreadable_text_file",
+                "path": relative, "detail": error_detail(error),
+            })
             continue
-        relative = path.relative_to(root).as_posix()
         # Avoid treating scanners themselves as findings: their regexes
         # contain the patterns being searched for by design.
         if path.name in {"release_check.py", "validate_artifact.py"}:
@@ -130,11 +141,15 @@ def check_markdown_links(root: Path, files: list[Path], findings: list[dict[str,
     for path in files:
         if path.suffix.lower() != ".md":
             continue
+        relative = path.relative_to(root).as_posix()
         try:
             content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError) as error:
+            findings.append({
+                "severity": "error", "kind": "unreadable_markdown",
+                "path": relative, "detail": error_detail(error),
+            })
             continue
-        relative = path.relative_to(root).as_posix()
         for raw_target in MARKDOWN_LINK_RE.findall(content):
             target = raw_target.strip()
             # Markdown permits an optional quoted title after the destination.
@@ -200,8 +215,11 @@ def check_protocol(root: Path, findings: list[dict[str, Any]]) -> dict[str, Any]
             }
         if expected_pairs != reference_pairs:
             findings.append({"severity": "error", "kind": "table2_manifest_reference_mismatch"})
-    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
-        pass
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError, TypeError) as error:
+        findings.append({
+            "severity": "error", "kind": "invalid_table2_protocol",
+            "path": "protocol/table2_manifest.json", "detail": error_detail(error),
+        })
     try:
         with (protocol / "table2_reference.csv").open(encoding="utf-8", newline="") as stream:
             rows = list(csv.DictReader(stream))
@@ -213,17 +231,57 @@ def check_protocol(root: Path, findings: list[dict[str, Any]]) -> dict[str, Any]
                 for metric in ("acc", "auc", "f1", "sp", "eo"):
                     if row.get(f"{metric}_ungsl") in (None, "") or row.get(f"{metric}_fairu") in (None, ""):
                         findings.append({"severity": "error", "kind": "table2_missing_metric", "pair": f"{row.get('dataset')}__{row.get('backbone')}", "metric": metric})
-    except (OSError, UnicodeError):
-        pass
-    for filename, expected in (("table4_reference.csv", 40), ("table5_reference.csv", 24)):
+    except (OSError, UnicodeError, csv.Error) as error:
+        findings.append({
+            "severity": "error", "kind": "invalid_table2_reference",
+            "path": "protocol/table2_reference.csv", "detail": error_detail(error),
+        })
+
+    # Derive the reference contract from the manifests instead of hard-coding
+    # row counts that become stale when the manuscript's table changes.
+    for table, item_key, csv_key in (
+        ("table4", "methods", "method"),
+        ("table5", "variants", "variant"),
+    ):
+        manifest_path = protocol / f"{table}_manifest.json"
+        reference_path = protocol / f"{table}_reference.csv"
         try:
-            with (protocol / filename).open(encoding="utf-8", newline="") as stream:
-                count = sum(1 for _ in csv.DictReader(stream))
-            stats[f"{filename}_rows"] = count
-            if count != expected:
-                findings.append({"severity": "error", "kind": "reference_count", "path": f"protocol/{filename}", "expected": expected, "observed": count})
-        except OSError:
-            pass
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            expected_rows = [
+                (str(row["dataset"]), str(item))
+                for row in manifest["rows"] for item in row[item_key]
+            ]
+            if not expected_rows:
+                raise ValueError("manifest contains no reference rows")
+        except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+            findings.append({
+                "severity": "error", "kind": "invalid_reference_manifest",
+                "path": f"protocol/{table}_manifest.json", "detail": error_detail(error),
+            })
+            continue
+        try:
+            with reference_path.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+        except (OSError, UnicodeError, csv.Error) as error:
+            findings.append({
+                "severity": "error", "kind": "invalid_reference_csv",
+                "path": f"protocol/{table}_reference.csv", "detail": error_detail(error),
+            })
+            continue
+        observed_rows = [(str(row.get("dataset")), str(row.get(csv_key))) for row in rows]
+        stats[f"{table}_reference_rows"] = len(rows)
+        if observed_rows != expected_rows:
+            findings.append({
+                "severity": "error", "kind": "reference_manifest_mismatch",
+                "path": f"protocol/{table}_reference.csv",
+                "expected": len(expected_rows), "observed": len(rows),
+            })
+        for row_number, row in enumerate(rows, start=2):
+            if row.get("status") != "reference":
+                findings.append({
+                    "severity": "error", "kind": "reference_status",
+                    "path": f"protocol/{table}_reference.csv", "line": row_number,
+                })
     return stats
 
 
@@ -248,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     errors = [item for item in findings if item.get("severity") == "error"]
     report = {
         "schema_version": 1,
-        "root": str(root),
+        "root": ".",
         "file_count": len(files),
         "protocol": protocol_stats,
         "status": "fail" if errors else "pass",

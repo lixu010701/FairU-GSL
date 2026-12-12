@@ -1,35 +1,74 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "table": "Table 3",
-  "source": "FairU-GSL WSDM 2027 manuscript, Table 3",
+  "source": "FairU-GSL DASFAA 2027 manuscript, Table 3 and Section 6.4",
   "status": "reference_only",
-  "description": "Published summary values. These values are not seed-level observations and must not be used as synthetic input to the statistical test.",
-  "metrics": {
-    "acc": {
-      "improved_pairs": 43,
-      "median_change": 2.23,
-      "p_holm": 1.14e-12
+  "controlled_comparison": {
+    "caption": "Controlled comparison on GRCN with a validation-tuned UnGSL suppression factor",
+    "backbone": "GRCN",
+    "beta_grid": [0.01, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 0.95],
+    "selection": "mean validation score over five seeds; higher validation AUC then lower trial index for implementation ties",
+    "paper_variant": "ungsl_beta_sensitivity",
+    "base_config_example": "configs/examples/grcn_germanA_beta_sensitivity.json",
+    "search_space": "configs/search_spaces/ungsl_grcn_beta_sensitivity.json",
+    "control_overrides": {
+      "delta_eps": 0.0,
+      "use_sfs": false,
+      "use_phi": false,
+      "fair_alpha_sp": 0.0,
+      "fair_alpha_eo": 0.0,
+      "fair_alpha_struct": 0.0
     },
-    "auc": {
-      "improved_pairs": 43,
-      "median_change": 1.82,
-      "p_holm": 1.14e-12
-    },
-    "f1": {
-      "improved_pairs": 41,
-      "median_change": 1.71,
-      "p_holm": 2.79e-08
-    },
-    "sp": {
-      "improved_pairs": 43,
-      "median_change": -3.65,
-      "p_holm": 1.14e-12
-    },
-    "eo": {
-      "improved_pairs": 43,
-      "median_change": -3.80,
-      "p_holm": 1.14e-12
-    }
+    "value_encoding": "each metric is [mean, std] on the 0-100 scale",
+    "validation_curve_status": "not_recovered_in_public_artifact; do not synthesize curves from these summaries",
+    "datasets": [
+      {
+        "dataset": "CreditA",
+        "selected_beta": 0.2,
+        "methods": {
+          "Backbone": {"acc": [67.41, 0.84], "auc": [70.53, 2.14], "f1": [61.25, 2.03], "sp": [7.63, 2.34], "eo": [7.54, 1.42]},
+          "UnGSL": {"acc": [73.81, 0.63], "auc": [75.76, 3.16], "f1": [65.78, 1.37], "sp": [13.50, 3.88], "eo": [13.21, 1.85]},
+          "UnGSL-beta*": {"acc": [73.42, 0.36], "auc": [76.68, 2.55], "f1": [66.99, 1.63], "sp": [10.57, 1.58], "eo": [11.47, 1.37]},
+          "FairU-GSL": {"acc": [78.08, 1.40], "auc": [80.82, 3.22], "f1": [69.56, 1.03], "sp": [2.58, 0.76], "eo": [1.47, 0.80]}
+        }
+      },
+      {
+        "dataset": "GermanA",
+        "selected_beta": 0.4,
+        "methods": {
+          "Backbone": {"acc": [81.31, 2.35], "auc": [87.36, 2.24], "f1": [75.63, 1.46], "sp": [5.69, 3.38], "eo": [4.74, 1.52]},
+          "UnGSL": {"acc": [84.00, 1.13], "auc": [90.75, 1.80], "f1": [79.98, 1.32], "sp": [7.92, 4.13], "eo": [5.59, 2.10]},
+          "UnGSL-beta*": {"acc": [85.53, 1.46], "auc": [91.42, 1.31], "f1": [81.44, 2.25], "sp": [6.63, 3.19], "eo": [5.43, 2.61]},
+          "FairU-GSL": {"acc": [87.84, 2.33], "auc": [94.23, 2.19], "f1": [85.48, 3.26], "sp": [3.98, 4.63], "eo": [2.02, 2.46]}
+        }
+      },
+      {
+        "dataset": "Syn-2",
+        "selected_beta": 0.4,
+        "methods": {
+          "Backbone": {"acc": [73.53, 0.46], "auc": [81.46, 0.26], "f1": [73.24, 0.25], "sp": [29.21, 1.25], "eo": [31.01, 2.19]},
+          "UnGSL": {"acc": [76.50, 0.37], "auc": [84.77, 0.38], "f1": [76.40, 0.36], "sp": [31.07, 1.42], "eo": [34.84, 1.55]},
+          "UnGSL-beta*": {"acc": [76.85, 0.67], "auc": [84.93, 0.57], "f1": [76.63, 0.41], "sp": [30.14, 1.36], "eo": [32.78, 1.45]},
+          "FairU-GSL": {"acc": [77.54, 0.62], "auc": [85.80, 0.51], "f1": [77.45, 0.63], "sp": [26.31, 1.81], "eo": [28.50, 2.31]}
+        }
+      }
+    ]
   },
-  "reproduction_note": "The manuscript does not publish the 43 pair-level means or the five-seed raw outputs. Run scripts/analyze_table3.py on the archived raw Table 2 records; do not fabricate those inputs from mean+/-std values."
+  "section_6_4_significance": {
+    "source": "FairU-GSL DASFAA 2027 manuscript, Section 6.4",
+    "status": "reference_only",
+    "description": "Printed pair counts, oriented median improvements, and the reported upper bound for Holm-adjusted p-values. Mean/std summaries are not seed-level observations.",
+    "analysis_unit": "43 feasible dataset-backbone pairs after averaging five seeds within each pair and method",
+    "n_pairs": 43,
+    "n_seeds_per_pair_method": 5,
+    "change_orientation": "positive is improvement: FairU-UnGSL for ACC/AUC/F1 and UnGSL-FairU for SP/EO",
+    "metrics": {
+      "acc": {"improved_pairs": 43, "median_change": 2.23, "p_holm_upper_bound": 1e-6},
+      "auc": {"improved_pairs": 43, "p_holm_upper_bound": 1e-6},
+      "f1": {"p_holm_upper_bound": 1e-6},
+      "sp": {"improved_pairs": 43, "median_change": 3.65, "p_holm_upper_bound": 1e-6},
+      "eo": {"improved_pairs": 43, "median_change": 3.80, "p_holm_upper_bound": 1e-6}
+    },
+    "reproduction_note": "Run scripts/analyze_table3.py on archived raw Table 2 records. The filename is retained for compatibility, but the statistical analysis belongs to Section 6.4, not Table 3. Never fabricate pair or seed inputs from mean+/-std values."
+  }
 }

@@ -26,13 +26,14 @@ For PROSE and scalable IDGL, pass the exact anchor index artifact used by the
 run::
 
     python -B scripts/export_graph.py ... --anchor-indices anchors.npy \
-        --representation anchor
+        --representation dense
 
-Anchor matrices are rectangular ``[N,R]`` representations.  Expanding one to
-``[N,N]`` uses the documented two-sided row/column normalization and is an
-approximation, not the square paper operator ``N(B)``.  Use
-``--allow-derived-anchors`` only when exact anchor provenance is unavailable;
-the manifest then records that the indices were reconstructed from a seed.
+Their native rectangular operator R induces the exact square backbone message
+operator ``row_normalized(R) @ column_normalized(R).T``.  Strict exports apply
+FairU to that square structure before export; a rectangular anchor payload is
+an explicitly non-strict representation and is never labelled as the paper's
+Ahat_fair.  ``--allow-derived-anchors`` is forbidden in strict mode because a
+seed-derived permutation is not proof of the historical anchor provenance.
 """
 
 from __future__ import annotations
@@ -238,13 +239,10 @@ def _validate_paper_config(config: Mapping[str, Any], *, allow_nonstrict: bool) 
 def _torch_load(path: Path, *, device: str):
     import torch
 
-    # PyTorch 2.6 changed the default ``weights_only`` value.  State dicts and
-    # tensors are safe under either mode; the fallback keeps this utility
-    # usable across the versions listed in requirements-lock.txt.
-    try:
-        return torch.load(path, map_location=device, weights_only=False)
-    except TypeError:
-        return torch.load(path, map_location=device)
+    # Checkpoints contain tensors and primitive provenance only.  Disable
+    # arbitrary pickle-object loading explicitly; this is supported by the
+    # locked torch==2.1.2 runtime and by newer PyTorch versions.
+    return torch.load(path, map_location=device, weights_only=True)
 
 
 def _is_tensor(value: Any) -> bool:
@@ -572,6 +570,11 @@ def _anchor_to_dense(anchor):
 
 def _native_anchor(model, refined):
     import torch
+    # A square refined return is already the post-FairU paper structure.  Never
+    # replace it with the separately cached raw backbone anchor matrix.
+    if torch.is_tensor(refined) and refined.ndim == 2 \
+            and refined.shape[0] == refined.shape[1]:
+        return None
     candidate = getattr(model, "_last_node_anchor_adj", None)
     if candidate is not None:
         return candidate
@@ -661,8 +664,7 @@ def _load_graph_input(path: Path, *, device: str):
 
 def _write_archive(output: Path, *, representation: str, graph: Any,
                    anchor_nodes: np.ndarray | None, metadata: dict[str, Any],
-                   force: bool, max_dense_elements: int,
-                   dense_approximation: bool = False) -> None:
+                   force: bool, max_dense_elements: int) -> None:
     import torch
     if output.exists() and not force:
         raise FileExistsError(f"refusing to overwrite {output}; pass --force")
@@ -741,6 +743,17 @@ def export_graph(args: argparse.Namespace) -> dict[str, Any]:
         config, allow_nonstrict=args.allow_nonstrict
     )
     dataset = _normalise_dataset(config.get("dataset"))
+    if config.get("paper_strict") is True:
+        if args.allow_derived_anchors:
+            raise ValueError(
+                "strict export forbids --allow-derived-anchors: seed-derived "
+                "indices are not exact historical anchor provenance"
+            )
+        if args.representation == "anchor":
+            raise ValueError(
+                "strict export requires dense or sparse post-FairU Ahat_fair, "
+                "not a rectangular anchor payload"
+            )
     data_root = _resolve_path(
         args.data_root or config.get("data_root", "dataset"),
         config_dir=config_path.parent,
@@ -967,28 +980,35 @@ def export_graph(args: argparse.Namespace) -> dict[str, Any]:
         entropy_path_hash = None
         model_load_info = {"source_graph": True}
 
-    # Select the requested representation.  ``auto`` preserves native anchor
-    # and sparse layouts; square conversion is explicit and marked approximate.
+    if config.get("paper_strict") is True:
+        if native_anchor is not None:
+            raise ValueError(
+                "strict export resolved a rectangular anchor payload instead of "
+                "the post-FairU square structure; use --allow-nonstrict only for "
+                "an explicitly labelled compatibility export"
+            )
+    # Select the requested representation. Strict runs reach this point only
+    # with a square post-FairU graph. Rectangular anchors are compatibility-only.
     requested = args.representation
     if requested == "auto":
         if native_anchor is not None:
             representation = "anchor"
             graph_for_export = native_anchor
-            dense_approximation = False
+            square_from_rectangular_anchor = False
         elif getattr(refined, "is_sparse", False):
             representation = "sparse"
             graph_for_export = refined
-            dense_approximation = False
+            square_from_rectangular_anchor = False
         else:
             representation = "dense"
             graph_for_export = refined
-            dense_approximation = False
+            square_from_rectangular_anchor = False
     elif requested == "anchor":
         if native_anchor is None:
             raise ValueError("--representation anchor requires a native [N,R] structure")
         representation = "anchor"
         graph_for_export = native_anchor
-        dense_approximation = False
+        square_from_rectangular_anchor = False
     elif requested in {"dense", "sparse"}:
         if native_anchor is not None:
             import torch
@@ -999,10 +1019,10 @@ def export_graph(args: argparse.Namespace) -> dict[str, Any]:
                     f"above --max-dense-elements={args.max_dense_elements}"
                 )
             graph_for_export = _anchor_to_dense(native_anchor)
-            dense_approximation = True
+            square_from_rectangular_anchor = True
         else:
             graph_for_export = refined
-            dense_approximation = False
+            square_from_rectangular_anchor = False
         representation = requested
     else:
         raise ValueError("--representation must be auto, dense, sparse, or anchor")
@@ -1024,7 +1044,7 @@ def export_graph(args: argparse.Namespace) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         "schema_version": 1,
         "artifact_type": "frozen_refined_graph",
-        "paper": "WSDM 2027 FairU-GSL",
+        "paper": "DASFAA 2027 FairU-GSL",
         "dataset": dataset,
         "backbone": backbone,
         "paper_variant": variant,
@@ -1035,7 +1055,12 @@ def export_graph(args: argparse.Namespace) -> dict[str, Any]:
         "self_loop_policy": "graph payload does not add a prediction self-loop",
         "shape": list(_tensor_shape(graph_for_export)),
         "dtype": str(getattr(graph_for_export, "dtype", "unknown")),
-        "dense_square_approximation": bool(dense_approximation),
+        "non_strict_square_from_rectangular_anchor": bool(square_from_rectangular_anchor),
+        "square_induction_semantics": (
+            "exact native induction of a non-strict rectangular payload; "
+            "not a strict post-FairU square export"
+            if square_from_rectangular_anchor else None
+        ),
         "anchor": {
             "is_rectangular": bool(representation == "anchor" or native_anchor is not None),
             "count": int(anchor_nodes.size) if anchor_nodes is not None else None,
@@ -1043,7 +1068,8 @@ def export_graph(args: argparse.Namespace) -> dict[str, Any]:
             "indices_sha256": anchor_hash,
             "indices_artifact_sha256": anchor_file_hash,
             "square_expansion": (
-                "row_normalized(R) @ column_normalized(R).T; approximation only"
+                "exact native induction row_normalized(R) @ column_normalized(R).T "
+                "of a non-strict rectangular payload; not a strict post-FairU square export"
                 if native_anchor is not None else None
             ),
             "is_paper_square_N": False if native_anchor is not None else None,
@@ -1079,7 +1105,6 @@ def export_graph(args: argparse.Namespace) -> dict[str, Any]:
         output, representation=representation, graph=graph_for_export,
         anchor_nodes=anchor_nodes, metadata=metadata, force=args.force,
         max_dense_elements=args.max_dense_elements,
-        dense_approximation=dense_approximation,
     )
     # Add output hash only after the archive bytes are final.
     manifest_path, checksum_path = _sidecars(output, metadata, force=args.force)
@@ -1127,8 +1152,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="state_dict run to select from a checkpoint wrapper")
     parser.add_argument("--max-dense-elements", type=int, default=100_000_000,
                         help="allocation guard for dense/anchor expansion")
-    parser.add_argument("--allow-derived-anchors", action="store_true",
-                        help="derive anchors from a seed and mark provenance as approximate")
+    parser.add_argument(
+        "--allow-derived-anchors", action="store_true",
+        help=(
+            "non-strict compatibility only: derive anchor IDs from a seed and "
+            "mark them as unverified provenance; forbidden in paper-strict export"
+        ),
+    )
     parser.add_argument("--allow-partial-checkpoint", action="store_true",
                         help="permit missing state entries after a reviewed checkpoint conversion")
     parser.add_argument("--allow-nonstrict", action="store_true",

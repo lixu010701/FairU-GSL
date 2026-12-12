@@ -92,6 +92,7 @@ class FairGRCN(nn.Module):
             'use_sfs': conf.get('use_sfs', conf.get('use_fairdrop', True)),
             'use_phi': conf.get('use_phi', True),
             'threshold_scope': conf.get('threshold_scope', 'node'),
+            'sfs_scope': conf.get('sfs_scope', 'same'),
         }
         use_sparse = conf.get('use_sparse', n_nodes > 5000)
         if use_sparse:
@@ -104,10 +105,30 @@ class FairGRCN(nn.Module):
         # Fusion weight
         self.fusion_ratio = conf.get('fusion_ratio', 0.5)
 
-        # Skip graph learning for large graphs (memory efficiency)
-        self.skip_graph_learning = conf.get('skip_graph_learning', n_nodes > 5000)
+        # Never substitute S=A for GRCN in a paper-strict run.  The legacy
+        # large-graph fallback remains available only when explicitly requested
+        # in a non-strict diagnostic run and is recorded as such.
+        self.paper_strict = bool(conf.get('paper_strict', False))
+        default_skip = n_nodes > 5000 and not self.paper_strict
+        self.skip_graph_learning = bool(
+            conf.get('skip_graph_learning', default_skip)
+        )
+        if self.paper_strict and self.skip_graph_learning:
+            raise ValueError(
+                "GRCN paper_strict=true does not permit skip_graph_learning=true: "
+                "S=A is an observed-graph control, not GRCN graph learning. "
+                "Set skip_graph_learning=false and provide sufficient memory, "
+                "or label the run as a non-strict control."
+            )
+        self.execution_branch = {
+            'structure_path': (
+                'observed_graph_fallback_non_strict'
+                if self.skip_graph_learning else 'dense_knn_graph_learning'
+            ),
+            'skip_graph_learning': self.skip_graph_learning,
+        }
         if self.skip_graph_learning:
-            print(f"  Skipping graph learning (n_nodes={n_nodes} > 5000), applying FairUnGSL directly to original adj")
+            print(f"  Non-strict observed-graph control (n_nodes={n_nodes}); GRCN learning is disabled")
 
         # Cached normalized adjacency (set on first forward call)
         self._adj_norm_cache = None
@@ -115,7 +136,6 @@ class FairGRCN(nn.Module):
         self._freeze_structure = bool(conf.get('freeze_backbone', False))
         # ``paper_strict`` selects the manuscript operator for every GCN view.
         # Keep the legacy normalizer available for explicitly non-strict runs.
-        self.paper_strict = bool(conf.get('paper_strict', False))
         self._stage = 'fairu'
         self._fairu_enabled = True
         self._last_backbone_structure = None

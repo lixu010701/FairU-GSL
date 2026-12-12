@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert frozen Table 2 result JSON files to Table 3 raw-input CSV.
+"""Convert frozen Table 2 result JSON files to Section 6.4 raw-input CSV.
 
 The training writer stores one result document per invocation with five nested
 run records.  This utility extracts those records, checks that every file is a
@@ -153,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
                 "source_count": len(sources),
                 "row_count": len(all_rows),
                 "sources": sources,
-                "note": "Method inference is heuristic unless --method or result metadata.method was supplied; review before Table 3 analysis.",
+                "note": "Method inference is heuristic unless --method or result metadata.method was supplied; review before Section 6.4 analysis.",
             }, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
     print(f"Wrote {len(all_rows)} rows from {len(sources)} result files to {args.output}")

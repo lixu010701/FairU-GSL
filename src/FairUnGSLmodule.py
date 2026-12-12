@@ -17,8 +17,11 @@ For every represented directed edge (i, j), the paper defines
   q = 2 * sigmoid(confidence[j] - epsilon_ij) when the argument is non-negative
       and beta otherwise.
 
-During training, SFS replaces q by Bernoulli(beta) only for same-group floor
-edges.  The deterministic FairU output additionally multiplies q by
+During training, the main SFS rule replaces q by Bernoulli(beta) only for
+same-group floor edges (``sfs_scope='same'``).  The explicitly named Table 5
+ablation ``sfs_scope='all'`` samples every floor edge, including cross-group
+ones.  Evaluation always restores the deterministic floor.  The deterministic
+FairU output additionally multiplies q by
 
   phi = 1 - sigmoid(lambda[i]) * abs(g[i]-g[j]) * (1-confidence[j]).
 
@@ -138,6 +141,7 @@ def _edge_factors(
     use_sfs: bool,
     use_phi: bool,
     threshold_scope: str = "node",
+    sfs_scope: str = "same",
 ):
     """Compute edge factors without allocating a square matrix.
 
@@ -186,12 +190,19 @@ def _edge_factors(
         values.new_full(argument.shape, beta),
     )
 
-    # Eq. (9): only non-zero same-group entries whose deterministic gate is at
-    # the floor are sampled.  Cross-group floor entries remain deterministic.
-    floor_same = (argument < 0) & (cross == 0) & (values != 0)
+    # Eq. (9): the main method samples only non-zero same-group floor entries.
+    # Table 5's separate ``SFS (all)`` ablation also samples cross-group floor
+    # entries.  Keep these as explicit, mutually exclusive protocol branches.
+    floor = (argument < 0) & (values != 0)
+    if sfs_scope == "same":
+        floor_to_sample = floor & (cross == 0)
+    elif sfs_scope == "all":
+        floor_to_sample = floor
+    else:
+        raise ValueError("sfs_scope must be 'same' or 'all'")
     if training and use_sfs:
         sample = torch.bernoulli(values.new_full(q_tilde.shape, beta))
-        q_train = torch.where(floor_same, sample, q_tilde)
+        q_train = torch.where(floor_to_sample, sample, q_tilde)
     else:
         q_train = q_tilde
 
@@ -199,7 +210,9 @@ def _edge_factors(
         phi = 1.0 - torch.sigmoid(lambdas[row]) * cross * (1.0 - sender_confidence)
     else:
         phi = torch.ones_like(q_tilde)
-    return values * q_train * phi, q_tilde, q_train, phi
+    gate_floor = floor
+    gate_pass = (argument >= 0) & (values != 0)
+    return values * q_train * phi, q_tilde, q_train, phi, gate_floor, gate_pass
 
 
 class _SquareFairU(nn.Module):
@@ -251,6 +264,9 @@ class _SquareFairU(nn.Module):
             use_sfs = cfg.get("use_fairdrop", True)
         self.use_sfs = bool(use_sfs)
         self.use_fairdrop = self.use_sfs
+        self.sfs_scope = str(cfg.get("sfs_scope", "same"))
+        if self.sfs_scope not in {"same", "all"}:
+            raise ValueError("sfs_scope must be 'same' or 'all'")
         self.use_phi = bool(cfg.get("use_phi", True))
         self._phi_enabled = self.use_phi and self.fair_mode != "E"
         self.last_diagnostics: dict[str, torch.Tensor] = {}
@@ -327,12 +343,13 @@ class _SquareFairU(nn.Module):
         )
         lambdas = getattr(self, "lambdas", None)
         if use_psi:
-            refined, q_tilde, q_train, phi = _edge_factors(
+            refined, q_tilde, q_train, phi, gate_floor, gate_pass = _edge_factors(
                 indices, values, self.thresholds, lambdas,
                 self.confidence_vector, self.sensitive,
                 beta=self.Beta, tau=self.tau, delta_eps=delta_eps,
                 training=bool(training), use_sfs=self.use_sfs,
                 use_phi=bool(use_phi), threshold_scope=self.threshold_scope,
+                sfs_scope=self.sfs_scope,
             )
         else:
             row, col = indices[0].long(), indices[1].long()
@@ -354,6 +371,13 @@ class _SquareFairU(nn.Module):
             "q_tilde": q_tilde,
             "q_train": q_train,
             "phi": phi,
+            # Gate state is defined on represented non-zero backbone entries,
+            # before multiplication by backbone weights or normalization.
+            "gate_floor": gate_floor
+            if use_psi else torch.zeros_like(values, dtype=torch.bool),
+            "gate_pass": gate_pass
+            if use_psi else values != 0,
+            "represented_nonzero": values != 0,
         }
         return self._restore(indices, refined, shape, kind)
 
@@ -383,7 +407,7 @@ class _SquareFairU(nn.Module):
     def edge_factors(self, indices: torch.Tensor, training: Optional[bool] = None):
         """Return q_tilde, q_train and phi for formula/unit tests."""
         edge_values = self.thresholds.new_ones(indices.shape[1])
-        _, q_tilde, q_train, phi = _edge_factors(
+        _, q_tilde, q_train, phi, _, _ = _edge_factors(
             indices.to(self.thresholds.device), edge_values, self.thresholds,
             getattr(self, "lambdas", None), self.confidence_vector, self.sensitive,
             beta=self.Beta, tau=self.tau,
@@ -393,6 +417,7 @@ class _SquareFairU(nn.Module):
             use_sfs=self.use_sfs,
             use_phi=self.use_phi and self.fair_mode != "E",
             threshold_scope=self.threshold_scope,
+            sfs_scope=self.sfs_scope,
         )
         return q_tilde, q_train, phi
 
@@ -455,6 +480,9 @@ class FairAnchorUnGSL(nn.Module):
             use_sfs = cfg.get("use_fairdrop", True)
         self.use_sfs = bool(use_sfs)
         self.use_fairdrop = self.use_sfs
+        self.sfs_scope = str(cfg.get("sfs_scope", "same"))
+        if self.sfs_scope not in {"same", "all"}:
+            raise ValueError("sfs_scope must be 'same' or 'all'")
         self.use_phi = bool(cfg.get("use_phi", True))
         self._phi_enabled = self.use_phi and self.fair_mode != "E"
         self.last_diagnostics: dict[str, torch.Tensor] = {}
@@ -505,12 +533,18 @@ class FairAnchorUnGSL(nn.Module):
                 self.tau * torch.sigmoid(argument),
                 adjacency.new_full(argument.shape, self.Beta),
             )
-            floor_same = (argument < 0) & (cross == 0) & (adjacency != 0)
+            floor = (argument < 0) & (adjacency != 0)
+            if self.sfs_scope == "same":
+                floor_to_sample = floor & (cross == 0)
+            elif self.sfs_scope == "all":
+                floor_to_sample = floor
+            else:
+                raise ValueError("sfs_scope must be 'same' or 'all'")
             if training and self.use_sfs:
                 sample = torch.bernoulli(
                     adjacency.new_full(q_tilde.shape, self.Beta)
                 )
-                q_train = torch.where(floor_same, sample, q_tilde)
+                q_train = torch.where(floor_to_sample, sample, q_tilde)
             else:
                 q_train = q_tilde
         else:
@@ -524,12 +558,14 @@ class FairAnchorUnGSL(nn.Module):
             )
         else:
             phi = torch.ones_like(adjacency)
-        return adjacency * q_train * phi, q_tilde, q_train, phi, cross, anchors
+        gate_floor = (argument < 0) & (adjacency != 0) if use_psi else torch.zeros_like(adjacency, dtype=torch.bool)
+        gate_pass = (argument >= 0) & (adjacency != 0) if use_psi else adjacency != 0
+        return adjacency * q_train * phi, q_tilde, q_train, phi, cross, anchors, gate_floor, gate_pass
 
     def _refine(self, adjacency, anchor_nodes, *, use_psi, use_phi, training):
         if training is None:
             training = bool(self.training)
-        result, q_tilde, q_train, phi, cross, anchors = self._factors(
+        result, q_tilde, q_train, phi, cross, anchors, gate_floor, gate_pass = self._factors(
             adjacency, anchor_nodes, use_psi=use_psi, use_phi=use_phi,
             training=bool(training)
         )
@@ -539,6 +575,9 @@ class FairAnchorUnGSL(nn.Module):
             "phi": phi,
             "cross": cross,
             "anchor_nodes": anchors,
+            "gate_floor": gate_floor,
+            "gate_pass": gate_pass,
+            "represented_nonzero": adjacency != 0,
         }
         return result
 

@@ -3,12 +3,12 @@
   "artifact_type": "paper_protocol_manifest",
   "table": "Table 4",
   "paper": {
-    "venue": "WSDM 2027",
+    "venue": "DASFAA 2027",
     "question": "Transfer the learned graph to FairGNN and compare fair-GNN baselines",
     "reported_scale": "0-100 percentage points",
     "reported_summary": "mean +/- std over five seeds",
     "feature_policy": "Sensitive attributes are used for graph refinement/evaluation only and are excluded from predictor X.",
-    "pseudocode_note": "The FairU graph export follows the equation-derived protocol in README.md (Derived paper pseudocode); the PDF has no formal Algorithm 1 box."
+    "pseudocode_note": "The FairU graph export follows the DASFAA manuscript's formal Algorithm 1 and normalization contract."
   },
   "status": "protocol_with_reference_values",
   "warning": "The official baseline repositories are external dependencies. Their reference rows are not executable from this repository until each checkout, commit, environment, command, and license is recorded.",

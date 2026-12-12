@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a perturbed graph copy for the structural-noise experiment (RQ7).
+"""Generate a perturbed graph copy for Section 6.11 structural noise (RQ5).
 
 The paper perturbs the NBA adjacency with random edge deletion and random edge
 addition at {0, 20, 40, 60, 80} percent of |E|, regenerating the perturbation
@@ -178,7 +178,7 @@ def perturb(dataset: str, data_root: Path, mode: str, percent: float,
     manifest = {
         "schema_version": 1,
         "artifact_type": "perturbed_graph_dataset",
-        "paper_section": "RQ7 robustness to structural noise",
+        "paper_section": "DASFAA Section 6.11 (RQ5) robustness to structural noise",
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "dataset": dataset,
         "mode": mode,
